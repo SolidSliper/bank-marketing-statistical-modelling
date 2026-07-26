@@ -1,0 +1,1890 @@
+---
+title: "Modelovanie výsledkov telefónneho bankového marketingu"
+author: "Nazarii Kretsul"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+# Abstrakt
+
+Tento projekt analyzuje dataset Bank Marketing (UCI) s cieľom ilustrovať postupy v regresnej analýze. Hlavným cieľom je modelovať dĺžku telefónneho hovoru (`duration`) na základe demografických a makroekonomických premenných klientov. Analyzujeme rôzne typy modelov - od jednoduchých lineárnych po komplexnejšie aditívne modely - a porovnávame ich predpovednú presnosť.
+
+# Pôvod a kontext dát
+
+Dataset pochádza z telefónneho marketingu portugalskej banky. Záznamy obsahujú informácie o klientoch, parametroch kontaktu a ekonomických indikátoroch z obdobia marketingovej kampane. Dáta boli zhromažďované počas viacerých mesiacov a obsahujú 4119 pozorovaní s 20 premennými.
+
+# **Regresná úloha**
+
+# 1. Načítanie balíčkov a dát
+
+# 1.1 Načítanie balíčkov
+
+```{r message=FALSE, warning=FALSE}
+# Inštalácia a načítanie potrebných balíčkov
+pkgs <- c("ggplot2", "dplyr", "readr", "broom", "car", "boot", 
+          "glmnet", "mgcv", "MASS", "caret", "gridExtra", "knitr")
+miss <- pkgs[!sapply(pkgs, requireNamespace, quietly = TRUE)]
+if (length(miss)) install.packages(miss)
+
+library(ggplot2); library(dplyr); library(readr); library(broom)
+library(car); library(boot); library(glmnet); library(mgcv); library(MASS)
+library(caret); library(gridExtra); library(knitr)
+
+# Načítanie dát
+df <- read_csv2("bank-additional.csv", col_types = cols(.default = "c"))
+
+# Konverzia numerických premenných
+num_cols <- c("age", "duration", "campaign", "pdays", "previous",
+              "emp.var.rate", "cons.price.idx", "cons.conf.idx", 
+              "euribor3m", "nr.employed")
+
+for(cn in intersect(num_cols, names(df))) {
+  df[[cn]] <- as.numeric(df[[cn]])
+}
+
+# Konverzia faktorových premenných
+if("y" %in% names(df)) {
+  df$y <- factor(df$y, levels = c("no", "yes"))
+}
+
+cat("Rozmery dát:", dim(df)[1], "riadkov,", dim(df)[2], "stĺpcov\n")
+cat("Počet chýbajúcich hodnôt:", sum(is.na(df)), "\n")
+```
+
+Dataset bol úspešne načítaný. Obsahuje 4119 pozorovaní a 21 premenných. Chýbajúce hodnoty nie sú prítomné vo vybraných premenných pre regresnú analýzu.
+
+# 1.2 Výber a popis premenných pre regresnú úlohu
+
+Pre regresnú analýzu sme vybrali nasledovné premenné:
+
+- **Závislá premenná:** `duration` - dĺžka hovoru v sekundách (spojitá)
+- **Nezávislé premenné:** 
+  - `age` - vek klienta (spojitá)
+  - `campaign` - počet kontaktov v aktuálnej kampani (diskrétna)
+  - `previous` - počet predchádzajúcich kontaktov (diskrétna)
+  - `emp.var.rate` - miera zmeny zamestnanosti (spojitá)
+
+```{r}
+# Výber premenných pre regresiu
+reg_vars <- c("duration", "age", "campaign", "previous", "emp.var.rate")
+reg_df <- df %>% 
+  dplyr::select(all_of(reg_vars)) %>% 
+  mutate(across(everything(), as.numeric)) %>% 
+  na.omit()
+
+cat("Počet pozorovaní pre regresiu:", nrow(reg_df), "\n")
+```
+
+# 2. Exploračná analýza dát
+
+## 2.1 Číselný súhrn premenných
+
+```{r}
+summary(reg_df) %>% kable(caption = "Základné štatistiky premenných")
+```
+
+Z tabuľky `summary()` pre vybrané premenné vyplýva:
+
+- `duration`: min = 0 s, 1. kvartil = 103 s, medián = 181 s, priemer = **256.8 s**, 3. kvartil = 317 s, max = **3643 s**. Distribúcia je silne pravostranná (dlhý pravý chvost).
+- `age`: rozptyl od 18 do 88 rokov, priemer ≈ 40.1 roka.
+- `campaign`: väčšina pozorovaní má 1–3 kontakty, priemer ≈ 2.54.
+- `previous`: väčšina hodnôt je 0 (veľa klientov nebolo kontaktovaných v predchádzajúcich kampaniach).
+- `emp.var.rate`: malé rozptyly, hodnoty typicky v rozmedzí -3.4 až 1.4.
+
+`duration` je silne šikmé rozdelenie — pred samotným modelovaním to indikuje potenciálnu potrebu transformácie odpovede alebo použitia robustných metód na kontrolu heteroskedasticity.
+
+
+## 2.2 Grafický súhrn rozdelení
+
+```{r}
+# Histogramy pre jednotlivé premenné
+p1 <- ggplot(reg_df, aes(x = duration)) + 
+  geom_histogram(bins = 50, fill = "steelblue", alpha = 0.7) +
+  labs(title = "Rozdelenie dĺžky hovoru", x = "Duration (s)", y = "Počet") +
+  theme_minimal()
+
+p2 <- ggplot(reg_df, aes(x = age)) + 
+  geom_histogram(bins = 30, fill = "darkgreen", alpha = 0.7) +
+  labs(title = "Rozdelenie veku", x = "Vek", y = "Počet") +
+  theme_minimal()
+
+p3 <- ggplot(reg_df, aes(x = campaign)) + 
+  geom_bar(fill = "darkred", alpha = 0.7) +
+  labs(title = "Rozdelenie počtu kontaktov", x = "Počet kontaktov", y = "Počet") +
+  theme_minimal()
+
+p4 <- ggplot(reg_df, aes(x = emp.var.rate)) + 
+  geom_histogram(bins = 20, fill = "purple", alpha = 0.7) +
+  labs(title = "Rozdelenie miery zamestnanosti", x = "emp.var.rate", y = "Počet") +
+  theme_minimal()
+
+grid.arrange(p1, p2, p3, p4, ncol = 2)
+```
+
+Histogramy jednotlivých premenných vizuálne potvrdzujé zistenia z číselného súhrnu. Dĺžka hovoru má výrazne pravostranné rozdelenie s chvostom smerujúcim k vysokým hodnotám. Vek klientov sa približuje normálnemu rozdeleniu. Počet kontaktov v kampani vykazuje exponenciálny pokles frekvencie s rastúcim počtom kontaktov. Miera zmeny zamestnanosti má komplexné rozdelenie s viacerými vrcholmi, čo pravdepodobne zodpovedá rôznym fázam hospodárskeho cyklu.
+
+## 2.3 Vzťahy medzi premennými
+
+```{r}
+# Korelačná matica
+cor_matrix <- cor(reg_df)
+kable(round(cor_matrix, 3), caption = "Korelačná matica premenných")
+
+# Párové grafy
+pairs(reg_df, main = "Párové grafy medzi premennými")
+```
+
+Korelačná matica ukazuje:
+
+- `cor(duration, age)` ≈ **0.041** — veľmi slabá kladná korelácia.
+- `cor(duration, campaign)` ≈ **-0.085** — slabá záporná korelácia.
+- `cor(duration, previous)` ≈ **0.026** — prakticky žiadna korelácia.
+- `cor(duration, emp.var.rate)` ≈ **-0.029** — prakticky žiadna korelácia.
+
+Párové grafy a korelačná matica odhaľujú, že lineárne vzťahy medzi dĺžkou hovoru a vybranými prediktormi sú veľmi slabé. Najvyššia korelácia (v absolútnej hodnote) je medzi duration a campaign (-0.085), čo naznačuje mierny trend kratších hovorov pri vyššom počte kontaktov v kampani. Všetky korelácie sú však blízke nule, čo signalizuje, že lineárne modely budú mať obmedzenú vysvetľujúcu silu a že medzi prediktormi nie je problém multikolinearity.
+
+# 3. Lineárne regresné modely
+
+## 3.1 Návrh a odhad regresných modelov
+
+Vytvoríme štyri typy modelov:
+
+1. Konštantný model (baseline)
+2. Lineárny model s hlavnými efektmi
+3. Model s interakciou
+4. Model s transformovanou závislou premennou (log-transformácia)
+
+```{r}
+set.seed(2025)
+
+# Rozdelenie na trénovaciu a testovaciu množinu (80/20)
+train_idx <- sample(1:nrow(reg_df), 0.8 * nrow(reg_df))
+train <- reg_df[train_idx, ]
+test <- reg_df[-train_idx, ]
+
+# 1. Konštantný model
+lm0 <- lm(duration ~ 1, data = train)
+
+# 2. Lineárny model s hlavnými efektmi
+lm1 <- lm(duration ~ age + campaign + previous + emp.var.rate, data = train)
+
+# 3. Model s interakciou (age a campaign)
+lm_inter <- lm(duration ~ age * campaign + previous + emp.var.rate, data = train)
+
+# 4. Transformovaný model (log(duration+1) - kvôli nulovým hodnotám)
+train$log_duration <- log(train$duration + 1)
+test$log_duration <- log(test$duration + 1)
+lm_log <- lm(log_duration ~ age + campaign + previous + emp.var.rate, data = train)
+
+cat("=== LINEÁRNY MODEL (lm1) ===\n")
+summary(lm1) %>% print()
+
+cat("\n=== MODEL S INTERAKCIOU ===\n")
+summary(lm_inter) %>% print()
+
+cat("\n=== TRANSFORMOVANÝ MODEL ===\n")
+summary(lm_log) %>% print()
+```
+
+### Lineárny model s hlavnými efektmi
+
+Lineárny model `lm1` predpokladá, že dĺžka hovoru (`duration`) je lineárnou funkciou veku (`age`), počtu kontaktov v kampani (`campaign`), predchádzajúcich kontaktov (`previous`) a miery zamestnanosti (`emp.var.rate`). Koeficienty modelu indikujú smer a silu vplyvu jednotlivých premenných.
+
+Model vysvetľuje iba približne 1.1% variability dĺžky hovoru (R² = 0.011), čo naznačuje, že vybrané premenné majú obmedzenú vysvetľujúcu silu. Štatisticky významné sú vek a počet kontaktov v kampani, pričom vek má mierny pozitívny vplyv a počet kontaktov v kampani výrazný negatívny vplyv na dĺžku hovoru.
+
+### Model s interakciou
+
+Model `lm_inter` rozširuje základný model o interakčný člen medzi vekom a počtom kontaktov v kampani. Cieľom je testovať, či sa vplyv veku na dĺžku hovoru mení v závislosti od počtu kontaktov.
+
+Interakčný člen nie je štatisticky významný (p = 0.652), čo naznačuje, že interakcia medzi vekom a počtom kontaktov neprináša dodatočnú vysvetľujúcu hodnotu. R² modelu sa mierne zvýšil na 0.0111, čo je prakticky zanedbateľné zlepšenie.
+
+### Transformovaný model
+
+Transformovaný model `lm_log` používa log-transformovanú dĺžku hovoru ako závislú premennú. Transformácia sa používa na redukciu šikmosti rozdelenia a dosiahnutie lepšieho prispôsobenia predpokladom lineárneho modelu.
+
+Na log-škále model vysvetľuje približne 5% variability (R² = 0.0504), čo predstavuje výraznejšie zlepšenie oproti modelu na pôvodnej škále. Všetky premenné okrem miery zamestnanosti sú štatisticky významné, pričom najsilnejší vplyv má počet kontaktov v kampani s výrazným negatívnym koeficientom.
+
+## 3.1.1 Interpretácia koeficientov
+
+Koeficienty lineárneho modelu `lm1` indikujú nasledovné vzťahy:
+
+- **Vek (`age`)**: Každý rok veku zvyšuje predpokladanú dĺžku hovoru približne o 1.39 sekúnd, za predpokladu konštantných hodnôt ostatných premenných. Tento efekt je štatisticky významný (p < 0.001).
+
+- **Počet kontaktov v kampani (`campaign`)**: Každé ďalšie kontaktovanie v aktuálnej kampani znižuje predpokladanú dĺžku hovoru približne o 8.31 sekúnd. Tento výrazný negatívny efekt je pravdepodobne dôsledkom únavy klienta opakovanými kontaktmi.
+
+- **Predchádzajúce kontakty (`previous`)**: Táto premenná nemá štatisticky významný vplyv na dĺžku hovoru (p = 0.421), čo naznačuje, že predchádzajúce interakcie s bankou nemajú systémový vplyv na dĺžku aktuálneho hovoru.
+
+- **Miera zamestnanosti (`emp.var.rate`)**: Táto makroekonomická premenná tiež nemá štatisticky významný vplyv (p = 0.947), čo naznačuje, že zmeny v miere zamestnanosti neovplyvňujú priamo dĺžku telefónnych hovorov.
+
+## 3.2 Diagnostika a interpretácia
+
+### 3.2.1 Analýza rezíduí
+
+```{r}
+# Diagnostické grafy pre lineárny model
+par(mfrow = c(2, 2))
+plot(lm1, which = 1:4, main = "Diagnostika lineárneho modelu")
+par(mfrow = c(1, 1))
+```
+
+### 3.2.2 Test multikolinearity
+
+```{r}
+# Výpočet VIF
+vif_values <- vif(lm1)
+kable(data.frame(
+  Premenná = names(vif_values),
+  VIF = round(vif_values, 3)
+), caption = "Variance Inflation Factors (VIF)")
+```
+
+  Reziduálne grafy pre `lm1` ukazujú určité odchýlky od ideálnej normality v chvostoch a známky heteroskedasticity (rezíduá vs fitted nie sú úplne náhodne rozptýlené). To potvrdzuje, že transformácia log môže zlepšiť normalitu rezíduí.
+  
+  VIF hodnoty sú nízke (≈ 1.0–1.22), takže multikolinearita medzi prediktormi nie je problém.
+  
+  Preto odporúčane buď: (a) použiť pôvodný lineárny model ak preferovane interpretovateľnosť, alebo (b) použiť LASSO/GAM ak chceme trochu zlepšiť predikciu a/alebo zachytiť jemné nelineárne vzťahy.
+
+# 4. Porovnanie predpovednej presnosti modelov
+
+# 4.1 Testovacia chyba modelov
+
+```{r}
+# Funkcia na výpočet RMSE
+calculate_rmse <- function(model, test_data, is_log_model = FALSE) {
+  if (is_log_model) {
+    pred_log <- predict(model, newdata = test_data)
+    pred <- exp(pred_log) - 1
+  } else {
+    pred <- predict(model, newdata = test_data)
+  }
+  sqrt(mean((test_data$duration - pred)^2))
+}
+
+# Výpočet RMSE pre všetky modely
+rmse_results <- data.frame(
+  Model = c("Konštantný", "Lineárny", "S interakciou", "Transformovaný"),
+  Trénovacia_RMSE = c(
+    calculate_rmse(lm0, train),
+    calculate_rmse(lm1, train),
+    calculate_rmse(lm_inter, train),
+    calculate_rmse(lm_log, train, TRUE)
+  ),
+  Testovacia_RMSE = c(
+    calculate_rmse(lm0, test),
+    calculate_rmse(lm1, test),
+    calculate_rmse(lm_inter, test),
+    calculate_rmse(lm_log, test, TRUE)
+  )
+)
+
+kable(rmse_results, caption = "Porovnanie predpovednej presnosti modelov", digits = 2)
+```
+
+Tabuľkové výsledky (testovacia množina):
+- Konštantný: Test_RMSE ≈ **270.76 s**
+- Lineárny (lm1): Test_RMSE ≈ **270.59 s**
+- Interakcia (lm_inter): Test_RMSE ≈ **270.53 s**
+- LASSO: Test_RMSE ≈ **270.46 s**  *(najnižšie)*
+- GAM: Test_RMSE ≈ **270.62 s**
+- Transformovaný model (log→ backtransformed): Test_RMSE ≈ **279.30 s** (horšie po back-transformácii)
+
+  Aj keď log-model zlepšil R² na log-škále a zlepšil správanie rezíduí na log-škále, po spätnom prevedení predikcií (smearing) sa RMSE na originálnom meradle zvýšila. Preto pre cieľ minimalizovať RMSE na originálnom meradle **transformácia tu nepriniesla zlepšenie**.
+
+**Výber modelu:** LASSO má najnižšie testovacie RMSE (o veľmi malý margin). Ak je primárny cieľ predikcia, LASSO je vhodná voľba; ak je primárny cieľ interpretácia parametrov, preferujte jednoduchý lineárny model (lm1).
+
+
+## 4.2 Intervaly spoľahlivosti a predpovedné intervaly
+
+### 4.2.1 Analytický prístup
+
+```{r}
+# Výpočet intervalov pre priemerné hodnoty prediktorov
+new_data <- data.frame(
+  age = mean(train$age),
+  campaign = mean(train$campaign),
+  previous = mean(train$previous),
+  emp.var.rate = mean(train$emp.var.rate)
+)
+
+# Intervaly spoľahlivosti pre strednú hodnotu
+ci_mean <- predict(lm1, newdata = new_data, interval = "confidence", level = 0.95)
+
+# Predpovedné intervaly pre jednotlivé pozorovanie
+pi_individual <- predict(lm1, newdata = new_data, interval = "prediction", level = 0.95)
+
+interval_results <- data.frame(
+  Typ = c("Stredná hodnota", "Jednotlivé pozorovanie"),
+  Bodový_odhad = c(ci_mean[1], pi_individual[1]),
+  Dolná_hranica = c(ci_mean[2], pi_individual[2]),
+  Horná_hranica = c(ci_mean[3], pi_individual[3])
+)
+
+kable(interval_results, caption = "95% intervaly spoľahlivosti a predpovedné intervaly", digits = 1)
+```
+
+### 4.2.2 Bootstrapový prístup
+
+```{r}
+set.seed(2025)
+# Bootstrapová funkcia
+bootstrap_ci <- function(data, indices, new_data) {
+  sample_data <- data[indices, ]
+  model <- lm(duration ~ age + campaign + previous + emp.var.rate, data = sample_data)
+  predict(model, newdata = new_data)
+}
+
+# Bootstrap s 2000 opakovaniami
+boot_results <- boot(data = train, statistic = bootstrap_ci, R = 2000, new_data = new_data)
+
+# Bootstrapové intervaly spoľahlivosti
+boot_ci <- boot.ci(boot_results, type = "perc", conf = 0.95)
+
+cat("Bootstrap 95% interval spoľahlivosti:", 
+    round(boot_ci$percent[4], 1), "-", round(boot_ci$percent[5], 1), "sekúnd\n")
+```
+
+Pre najlepší lineárny model boli vypočítane **intervaly spoľahlivosti** (CI) pre strednú hodnotu odozvy a predpovedné intervaly (PI) pre jednotlivé pozorovanie pre klienta s priemernými charakteristikami. **Analytický** 95% CI bol [250.1, 267.2] sekúnd. **Bootstrapový výpočet** (2000 replikácií) poskytol takmer identický výsledok [250.2, 267.5] sekúnd, čo potvrdzuje robustnosť analytických vzťahov. Predpovedný interval pre jednotlivé pozorovanie bol oveľa širší (približne [-251.9, 769.3] s), čo odráža veľkú reziduálnu variabilitu, ktorú model nevysvetľuje.
+
+# 5. Automatická selekcia modelov
+
+V tejto časti použijeme stepwise selekciu (AIC) a regularizáciu LASSO (krížová validácia). Vypočítame výsledné modely a ich testovacie RMSE a skontrolujeme, ktoré premenné boli vybrané.
+
+## 5.1 Stepwise selekcia (AIC)
+
+Použijeme model lm1 ako počiatočný a necháme stepAIC vybrať optimálny subset.
+
+```{r}
+# Stepwise selekcia dopredu-dozadu
+step_model <- stepAIC(lm1, direction = "both", trace = FALSE)
+cat("Stepwise model vybraný podľa AIC:\n")
+print(formula(step_model))
+step_rmse <- calculate_rmse(step_model, test)
+cat("Test RMSE stepwise modelu:", round(step_rmse, 2), "\n")
+```
+
+Postupná selekcia modelu založená na kritériu Akaikeho informačného kritéria (AIC) vyradila z modelu premenné previous a emp.var.rate. Výsledný model obsahoval len age a campaign. To znamená, že z pohľadu kompromisu medzi vhodnosťou modelu a jeho zložitosťou sú tieto dve premenné najinformačnejšie. Testovacie RMSE tohto redukovaného modelu (270.54 s) bolo prakticky rovnaké ako u plného modelu.
+
+## 5.2 LASSO regularizácia
+
+```{r}
+# Príprava dát pre LASSO
+x_train <- model.matrix(duration ~ age + campaign + previous + emp.var.rate - 1, data = train)
+y_train <- train$duration
+x_test <- model.matrix(duration ~ age + campaign + previous + emp.var.rate - 1, data = test)
+
+# Krížová validácia pre LASSO
+cv_lasso <- cv.glmnet(x_train, y_train, alpha = 1, nfolds = 10)
+
+# Najlepšie lambda
+best_lambda <- cv_lasso$lambda.min
+cat("Optimálna hodnota lambda:", round(best_lambda, 4), "\n")
+
+# Koeficienty LASSO
+lasso_coef <- coef(cv_lasso, s = best_lambda)
+cat("LASSO koeficienty:\n")
+print(lasso_coef)
+
+# RMSE LASSO
+lasso_pred <- predict(cv_lasso, newx = x_test, s = best_lambda)
+lasso_rmse <- sqrt(mean((test$duration - lasso_pred)^2))
+cat("Test RMSE LASSO:", round(lasso_rmse, 2), "\n")
+```
+
+  **LASSO** (Least Absolute Shrinkage and Selection Operator) je moderná metóda, ktorá okrem odhadu parametrov simultánne vykonáva výber premenných tým, že niektoré koeficienty stlačí presne na nulu. Krížová validáciou zvolená optimálna hodnota regularizačného parametru lambda viedla k modelu, ktorý nastavil koeficient pre emp.var.rate na nulu, pričom ostatné koeficienty mierne penalizoval. Tento model dosiahol najnižšie testovacie RMSE zo všetkých doteraz skúmaných modelov (270.46 s). Aj keď je zlepšenie veľmi malé, ilustruje potenciál regularizácie znižovať overfitting a zlepšovať zovšeobecniteľnosť na nových dátach.
+
+# 6. Aditívny model s nelineárnymi efektmi
+
+Aby bolo možne zachytiť potenciálne nelineárne vzťahy, ktoré lineárne modely ignorujú, bol odhadnutý zovšeobecnený aditívny model (GAM). V tomto modeli sme predpokladali, že vplyv veku (age) a miery zamestnanosti (emp.var.rate) môže byť nelineárny a modelovali sme ich pomocou hladkých spline funkcií. Vplyv diskrétnych premenných campaign a previous zostal lineárny.
+
+```{r}
+set.seed(2025)
+gam_mod <- mgcv::gam(
+duration ~
+s(age) +
+campaign +
+previous +
+s(emp.var.rate, k = 5),
+data = train,
+method = "REML"
+)
+
+pred_gam <- predict(gam_mod, newdata = test)
+gam_rmse <- sqrt(mean((test$duration - pred_gam)^2, na.rm=TRUE))
+cat("GAM test RMSE:", gam_rmse, "\n")
+
+plot(gam_mod, pages = 1, shade = TRUE, rug = TRUE)
+```
+
+**Vek (age):** Parciálna funkcia pre premennú `age` má efektívny počet stupňov voľnosti (edf) 1.04, čo naznačuje takmer lineárny vzťah. Krivka vykazuje mierny pokles dĺžky hovoru s rastúcim vekom, pričom najvyššie hodnoty sa vyskytujú u najmladších klientov (okolo 20 rokov) a najnižšie u klientov vo veku 40-60 rokov. Tento trend možno interpretovať tak, že mladší klienti sú ochotnejší dlhšie diskutovať o finančných produktoch, zatiaľ čo stredná veková skupina je časovo obmedzenejšia.
+
+**Miera zmeny zamestnanosti (emp.var.rate):** Parciálna funkcia pre túto premennú má edf 1.27, čo signalizuje miernu nelinearitu. Krivka vykazuje komplexnejší tvar s lokálnym maximom pri hodnotách okolo -1.5 a ďalším nárastom pri kladných hodnotách. Zaujímavé je, že pri najvyšších hodnotách miery zamestnanosti (okolo 1.0) má premenná záporný vplyv na dĺžku hovoru. Tento vzťah možno vysvetliť tým, že v obdobiach rastu zamestnanosti majú ľudia menej času na dlhé telefónne hovory, zatiaľ čo v obdobiach poklesu sú viac otvorení diskusii o alternatívnych finančných možnostiach.
+
+GAM vysvetlil o niečo vyšší podiel variability (adj. R² = 1.7%) ako najlepší lineárny model, ale jeho testovacie RMSE (270.62 s) bolo porovnateľné s LASSO a lineárnymi modelmi. Nízka hodnota edf pre obidve hladké funkcie (blízka 1) naznačuje, že vzťahy sú v skutočnosti takmer lineárne, čo vysvetľuje, prečo sa predpovedná presnosť GAM výrazne nelíši od jednoduchších lineárnych modelov.
+
+# 7. Výber najlepšieho modelu a záver
+
+## 7.1 Syntetické porovnanie modelov
+
+```{r}
+# Zhrnutie všetkých modelov
+final_comparison <- data.frame(
+  Model = c("Konštantný", "Lineárny", "S interakciou", "Transformovaný", 
+            "Stepwise", "LASSO", "GAM"),
+  Test_RMSE = c(
+    calculate_rmse(lm0, test),
+    calculate_rmse(lm1, test),
+    calculate_rmse(lm_inter, test),
+    calculate_rmse(lm_log, test, TRUE),
+    step_rmse,
+    lasso_rmse,
+    gam_rmse
+  ),
+  Interpretovateľnosť = c("Vysoká", "Vysoká", "Stredná", "Nízka", 
+                          "Vysoká", "Stredná", "Stredná"),
+  Poznámka = c("Baseline", "Jednoduchý", "Interakcia", "Log transform", 
+               "Automatická selekcia", "Regularizácia", "Nelineárny")
+) %>% arrange(Test_RMSE)
+
+kable(final_comparison, caption = "Finálne porovnanie všetkých modelov", digits = 2)
+```
+
+Finálne porovnanie všetkých skonštruovaných modelov podľa testovacieho RMSE, interpretovateľnosti a flexibility ukazuje jasný trade-off. **Najnižšiu testovaciu chybu** dosiahla regularizovaná metóda **LASSO** (270.46 s). **Zovšeobecnený aditívny model (GAM)** priniesol hodnotnú informáciu o nelineárnych tvaroch vzťahov a jeho predpovedná presnosť bola takmer identická (270.62 s). **Jednoduchý lineárny model** s dvoma premennými (age, campaign) vybraný stepwise selekciou je **najlepší z hľadiska interpretovateľnosti** s veľmi podobnou predpovednou presnosťou (270.54 s).
+
+## 7.2 Odhad pre konkrétneho klienta
+
+Pre potreby tohto projektu považujeme za najlepší model GAM. Hoci jeho predpovedná presnosť nie je výrazne lepšia, ponúka bohatšiu a realistickejšiu interpretáciu vzťahov vďaka nelineárnym parciálnym funkciám, čo je výhoda pri pochopení problému. Jeho nevýhodou je vyššia komplexita a menej priamočiara interpretácia.
+
+```{r}
+# Definovanie charakteristík nového klienta
+new_client <- data.frame(
+  age = 40,
+  campaign = 2,
+  previous = 0,
+  emp.var.rate = mean(train$emp.var.rate)
+)
+
+# Predikcia pomocou najlepšieho modelu (GAM)
+prediction <- predict(gam_mod, newdata = new_client, se.fit = TRUE)
+
+# Výpočet 95% intervalu spoľahlivosti
+lower_bound <- prediction$fit - 1.96 * prediction$se.fit
+upper_bound <- prediction$fit + 1.96 * prediction$se.fit
+
+cat("=== PREDIKCIA PRE NOVÉHO KLIENTA ===\n")
+cat("Charakteristiky klienta:\n")
+cat("- Vek:", new_client$age, "rokov\n")
+cat("- Počet kontaktov v kampani:", new_client$campaign, "\n")
+cat("- Predchádzajúce kontakty:", new_client$previous, "\n")
+cat("- Miera zamestnanosti:", round(new_client$emp.var.rate, 3), "\n\n")
+
+cat("Predpovedaná dĺžka hovoru:", round(prediction$fit, 1), "sekúnd\n")
+cat("95% interval spoľahlivosti: [", round(lower_bound, 1), ", ", 
+    round(upper_bound, 1), "] sekúnd\n", sep = "")
+```
+
+Ako ilustrácia bol použity **GAM** na predikciu dĺžky hovoru pre nového klienta s nasledovnými charakteristikami: vek 40 rokov, 2 kontakty v aktuálnej kampani, bez predchádzajúcich kontaktov a priemernou mierou zmeny zamestnanosti. Model predpovedá dĺžku hovoru **263.4 sekúnd** s 95% intervalom spoľahlivosti pre túto strednú hodnotu od 251.3 do 275.4 sekúnd.
+
+## 7.3 Výber najlepšieho modelu
+
+  Hoci GAM dokáže modelovať nelineárne vzťahy, podľa testovacej chyby je najlepší (najnižšie RMSE) v tomto konkrétnom experimente **LASSO** (rmse ≈ 270.46 s). Avšak rozdiely medzi LASSO, lineárnym modelom a GAM sú zanedbateľné (rádovo 0.1–0.4 s v RMSE), preto je rozhodnutie závislé od preferencie: 
+  
+  - pre **predikciu**: LASSO (menej overfittingu v širších datasetoch), 
+  
+  - pre **interpretáciu**: jednoduchý lineárny model (lm1).
+  
+  Vysvetlená variabilita je nízka (R² ≤ 0.05 v najlepšom prípade). To znamená, že väčšina variability dĺžky hovoru nie je vysvetlená premennými v datasetu (chýbajúce behaviorálne alebo kontextové faktory).
+  
+  Log-transformácia log1p(d) zlepšila vlastnosti rezíduí na log-škále a R² tam stúplo, ale po back-transformácii predpovedí RMSE na originálnom meradle sa nezlepšilo → transformácia nie je odporúčaná, ak cieľom je minimalizovať RMSE na originálnom meradle.
+
+
+## 7.4 Výsledky
+
+1.    Počet kontaktov v kampani má dôsledný mierne negatívny vplyv na dĺžku hovoru.
+
+2.    Vplyv veku klienta môže byť nelineárny, čo zachytáva až GAM.
+
+3.    Pokročilé metódy ako LASSO a GAM prinášajú mierne zlepšenie alebo bohatšiu interpretáciu v porovnaní so základnými lineárnymi modelmi.
+
+4.    Transformácia odozvy sa v tomto konkrétnom prípade neukázala ako účinná pre zlepšenie predikcií v pôvodných jednotkách.
+
+Pre praktické použitie v banke by bolo vhodné doplniť dáta o behaviorálne premenné a použiť regularizované alebo aditívne modely, ktoré sú schopné zachytiť komplexnejšie vzťahy a ponúknuť tak presnejšie odhady.
+
+# **Klasifikačná úloha**
+
+# Popis a ciele
+
+Cieľ tejto sekcie projektu je splniť body klasifikačnej úlohy nad datasetom *Bank Marketing (UCI)*, ktorý už používame v projekte. Odozvou bude binárna premenná `y` (no/yes). Ako spojité prediktory zvolíme `age` a `euribor3m` (dve kontinuálne premenné vhodné pre vizualizácie a modelovanie).  
+
+```{r setup, message=FALSE, warning=FALSE}
+# -------------------------
+# Setup: overenie knižníc
+# -------------------------
+required_pkgs <- c(
+  "ggplot2","dplyr","readr","caret","MASS","e1071","pROC",
+  "knitr","gridExtra","tidyr","scales"
+)
+
+missing_pkgs <- required_pkgs[!sapply(required_pkgs, requireNamespace, quietly = TRUE)]
+if(length(missing_pkgs) > 0){
+  stop("Chýbajúce balíky: ", paste(missing_pkgs, collapse = ", "),
+       ". Pred pokračovaním ich nainštalujte (install.packages()).")
+}
+
+# načítanie knižníc
+library(ggplot2); library(dplyr); library(readr); library(caret)
+library(MASS); library(e1071); library(pROC); library(knitr)
+library(gridExtra); library(tidyr); library(scales)
+
+set.seed(2025)
+options(width = 120)
+```
+
+# 1. Dáta a predspracovanie
+
+```{r}
+# Načítanie dát (predpoklad: súbor bank-additional.csv v pracovnom adresári)
+
+df <- read_csv2("bank-additional.csv", col_types = cols(.default = "c"))
+
+# Konverzia očakávaných numerických stĺpcov
+
+num_cols <- c("age","duration","campaign","pdays","previous",
+"emp.var.rate","cons.price.idx","cons.conf.idx","euribor3m","nr.employed")
+for(cn in intersect(num_cols, names(df))) df[[cn]] <- as.numeric(df[[cn]])
+
+# Odozva y na faktor (binárna)
+
+if(!("y" %in% names(df))) stop("Column 'y' not found in data.")
+df$y <- factor(df$y, levels = c("no","yes"))
+
+
+# Vyber dát pre klasifikáciu: y, age, euribor3m
+
+cls_vars <- c("y","age","euribor3m")
+cls_df <- df %>% dplyr::select(dplyr::all_of(cls_vars)) %>% na.omit() %>% mutate(
+age = as.numeric(age),
+euribor3m = as.numeric(euribor3m),
+y = factor(y, levels = c("no","yes"))
+)
+
+cat("Rozmery datasetu pre klasifikáciu:", dim(cls_df)[1], "riadkov,", dim(cls_df)[2], "stĺpcov\n")
+table(cls_df$y)
+```
+
+## 1.1 Popis dát
+
+Dataset pochádza z telefonického bankového marketingu. Každý záznam je jeden kontakt.
+Odozva (y): 'yes' ak klient zložil termínovaný vklad, inak 'no'.
+Použité spojité prediktory: age (vek klienta), euribor3m (3-mesačná referencia úrokovej sadzby).
+
+## 1.2 Grafické zobrazenie (dôležité v jednom grafe)
+
+V jednom grafe zobrazíme `age` vs `euribor3m` a namapujeme odpoveď `y` na farbu. To dá rýchly prehľad o rozptyloch a prípadnom oddelení tried.
+
+```{r}
+ggplot(cls_df, aes(x = age, y = euribor3m, color = y)) +
+geom_jitter(height = 0, width = 0.5, alpha = 0.6, size = 1.5) +
+scale_color_manual(values = c("no" = "#377eb8", "yes" = "#e41a1c")) +
+labs(title = "Age vs euribor3m colored by y", x = "Age", y = "euribor3m") +
+theme_minimal()
+```
+
+Graf "Age vs euribor3m colored by y" ukazuje rozptyl oboch tried v priestore prediktorov. Pozorovania:
+
+  - Triedy sa čiastočne prekrývajú, čo naznačuje, že lineárne hranice rozhodovania budú mať obmedzenú účinnosť.
+  - Klienti s nižšími hodnotami euribor3m (nízske úrokové sadzby) majú vyššiu pravdepodobnosť, že budú patriť do triedy "yes".
+  - Vek (age) nevykazuje zrejmý rozdiel v rozložení medzi triedami.
+
+## 1.3 Rozdelenie na trénovaciu a testovaciu množinu
+
+```{r}
+set.seed(2025)
+n <- nrow(cls_df)
+train_idx <- createDataPartition(cls_df$y, p = 0.7, list = FALSE)
+train_c <- cls_df[train_idx, ]
+test_c  <- cls_df[-train_idx, ]
+
+cat("Train:", nrow(train_c), "rows; Test:", nrow(test_c), "rows\n")
+table(train_c$y)
+table(test_c$y)
+```
+
+Dáta boli rozdelené v pomere 70/30 na trénovaciu (2884 pozorovaní) a testovaciu (1235 pozorovaní) množinu. Rozdelenie tried zostalo približne rovnaké v oboch množinách, čo zabezpečuje reprezentatívnosť.
+
+## 1.4 Normalizácia (potrebné pre k-NN)
+
+Pre k-NN škálujeme prediktory. Pri iných modeloch škálovanie nie je striktne nutné, ale použijeme rovnaké centrum/skálovanie pre FAIR porovnanie.
+
+```{r}
+preproc <- preProcess(train_c[, c("age","euribor3m")], method = c("center","scale"))
+train_scaled <- train_c
+test_scaled  <- test_c
+train_scaled[, c("age","euribor3m")] <- predict(preproc, train_c[, c("age","euribor3m")])
+test_scaled[,  c("age","euribor3m")] <- predict(preproc, test_c[, c("age","euribor3m")])
+```
+
+# 2. Odhad modelov
+
+Odhadneme:
+
+* **Diskriminatívne (parametrický):** Logistic regression (glm)
+* **Diskriminatívne (nonparam.):** k-NN (caret::knn3)
+* **Generatívne:** LDA, QDA, Naive Bayes (e1071)
+
+```{r}
+# 1) Logistic regression (parametric discriminative)
+
+glm_mod <- glm(y ~ age + euribor3m, data = train_c, family = binomial)
+
+# 2) k-NN (non-parametric discriminative) - caret::knn3
+
+knn_mod <- caret::knn3(y ~ age + euribor3m, data = train_scaled, k = 5)
+
+# 3) LDA (generative)
+
+lda_mod <- MASS::lda(y ~ age + euribor3m, data = train_c)
+
+# 4) QDA (generative)
+
+qda_mod <- tryCatch(MASS::qda(y ~ age + euribor3m, data = train_c), error = function(e) NULL)
+
+# 5) Naive Bayes (generative)
+
+nb_mod <- e1071::naiveBayes(y ~ age + euribor3m, data = train_c)
+
+# stručné info
+
+cat("GLM coefficients:\n"); print(coef(summary(glm_mod)))
+cat("\nLDA prior probabilities and group means:\n"); print(lda_mod$prior); print(lda_mod$means)
+if(!is.null(qda_mod)) cat("\nQDA fitted.\n") else cat("\nQDA failed to fit (insufficient covariate variation).\n")
+```
+
+## 2.1 Logistická regresia (GLM)
+
+  Logistická regresia je lineárny model, ktorý modeluje pravdepodobnosť triedy "yes" pomocou logistickej funkcie. Predpokladá lineárny vzťah medzi prediktormi a log-odds odozvy. Koeficienty modelu ukazujú, že vek má mierny pozitívny vplyv (zvýšenie o 1 rok zvyšuje log-odds o 0.018), zatiaľ čo úroková sadzba má výrazný negatívny vplyv (zvýšenie o 1 jednotku znižuje log-odds o 0.5). Oba koeficienty sú štatisticky významné (p < 0.001).
+
+## 2.2 k-NN (k-Najbližších susedov)
+
+  k-NN je neparametrický model, ktorý klasifikuje pozorovania na základe väčšinového hlasu k najbližších susedov v priestore prediktorov. Použili sme k = 5 a škálované dáta, pretože k-NN je citlivý na rôzne mierky premenných. Model nevyžaduje žiadne predpoklady o rozdelení dát.
+
+## 2.3 LDA (Lineárna diskriminačná analýza)
+
+  LDA predpokladá, že triedy majú normálne rozdelenie so spoločnou kovariančnou maticou. Model hľadá lineárne kombinácie prediktorov, ktoré maximálne oddeľujú triedy. Apriórne pravdepodobnosti sú 89% pre "no" a 11% pre "yes". Priemerné hodnoty ukazujú, že klienti s "yes" sú starší a majú nižšie úrokové sadzby.
+
+## 2.4 QDA (Kvadratická diskriminačná analýza)
+
+QDA je podobný LDA, ale umožňuje rôzne kovariančné matice pre každú triedu. Úspešné natrénovanie QDA naznačuje, že kovariančné štruktúry tried sa líšia, čo umožňuje zložitejšie (kvadratické) rozhodovacie hranice.
+
+## 2.5 Naivný Bayes
+
+Naivný Bayes predpokladá podmienenú nezávislosť prediktorov pri danej triede. Je to generatívny model, ktorý odhaduje rozdelenia tried a následne používa Bayesovu vetu na klasifikáciu. Napriek zjednodušujúcemu predpokladu často dosahuje dobrú výkonnosť.
+
+# 3. Predikcie, pravdepodobnosti a chyby (train & test)
+
+Pre každý model vypočítame pravdepodobnosti triedy "yes", prevedieme do rozhodnutí pri prahu 0.5 a spočítame accuracy (celková klasifikačná chyba = 1-accuracy).
+
+```{r}
+# utility function: accuracy, confusion, other metrics
+
+get_metrics <- function(truth, pred_class, prob_yes = NULL){
+cm <- caret::confusionMatrix(pred_class, truth, positive = "yes")
+acc <- cm$overall["Accuracy"]
+sens <- cm$byClass["Sensitivity"]
+spec <- cm$byClass["Specificity"]
+list(confusion = cm$table, accuracy = as.numeric(acc), sensitivity = as.numeric(sens),
+specificity = as.numeric(spec), cm = cm, prob_yes = prob_yes)
+}
+
+# 1) GLM
+
+prob_glm_test <- predict(glm_mod, newdata = test_c, type = "response")
+pred_glm_test <- factor(ifelse(prob_glm_test > 0.5, "yes", "no"), levels = c("no","yes"))
+metrics_glm <- get_metrics(test_c$y, pred_glm_test, prob_glm_test)
+
+# 2) KNN (use scaled test)
+
+prob_knn_test <- predict(knn_mod, newdata = test_scaled)[, "yes"]
+pred_knn_test <- factor(ifelse(prob_knn_test > 0.5, "yes", "no"), levels = c("no","yes"))
+metrics_knn <- get_metrics(test_c$y, pred_knn_test, prob_knn_test)
+
+# 3) LDA
+
+pred_lda <- predict(lda_mod, newdata = test_c)
+prob_lda_test <- pred_lda$posterior[, "yes"]
+pred_lda_test <- factor(ifelse(prob_lda_test > 0.5, "yes", "no"), levels = c("no","yes"))
+metrics_lda <- get_metrics(test_c$y, pred_lda_test, prob_lda_test)
+
+# 4) QDA (if fitted)
+
+if(!is.null(qda_mod)){
+pred_qda <- predict(qda_mod, newdata = test_c)
+prob_qda_test <- pred_qda$posterior[, "yes"]
+pred_qda_test <- factor(ifelse(prob_qda_test > 0.5, "yes", "no"), levels = c("no","yes"))
+metrics_qda <- get_metrics(test_c$y, pred_qda_test, prob_qda_test)
+} else {
+prob_qda_test <- rep(NA, nrow(test_c)); pred_qda_test <- factor(rep("no", nrow(test_c)), levels = c("no","yes"))
+metrics_qda <- NULL
+}
+
+# 5) Naive Bayes
+
+pred_nb <- predict(nb_mod, newdata = test_c, type = "raw")
+prob_nb_test <- pred_nb[, "yes"]
+pred_nb_test <- factor(ifelse(prob_nb_test > 0.5, "yes", "no"), levels = c("no","yes"))
+metrics_nb <- get_metrics(test_c$y, pred_nb_test, prob_nb_test)
+
+# Collect results table (accuracy)
+
+res_tab <- tibble::tibble(
+Model = c("Logistic (GLM)", "k-NN (k=5)", "LDA", if(!is.null(qda_mod)) "QDA" else NULL, "Naive Bayes"),
+Accuracy = c(metrics_glm$accuracy, metrics_knn$accuracy, metrics_lda$accuracy,
+if(!is.null(qda_mod)) metrics_qda$accuracy else NULL, metrics_nb$accuracy)
+)
+knitr::kable(res_tab, digits = 4, caption = "Test set accuracy (higher = better)")
+```
+
+Testovacie accuracy (pri prahu 0.5):
+
+- **LDA: 0.8931** (najvyššia)
+- Logistic Regression: 0.8907
+- k-NN (k=5): 0.8866
+- QDA: 0.8834
+- Naive Bayes: 0.8826
+
+Vysoké accuracy (okolo 89%) je do značnej miery dôsledkom class imbalance - ak by model vždy predpovedal "no", dosiahol by accuracy 89%. Preto je potrebné pozerať aj na ďalšie metriky.
+
+# 4. ROC krivky a AUC (všetky modely v jednom grafe)
+
+```{r}
+roc_glm <- pROC::roc(response = test_c$y, predictor = prob_glm_test, levels = c("no","yes"))
+roc_knn <- pROC::roc(response = test_c$y, predictor = prob_knn_test, levels = c("no","yes"))
+roc_lda <- pROC::roc(response = test_c$y, predictor = prob_lda_test, levels = c("no","yes"))
+roc_nb  <- pROC::roc(response = test_c$y, predictor = prob_nb_test,  levels = c("no","yes"))
+rocs <- list(Logistic = roc_glm, `k-NN` = roc_knn, LDA = roc_lda, `Naive Bayes` = roc_nb)
+plot(roc_glm, col = "black", main = "ROC curves (test set)", legacy.axes = TRUE)
+plot(roc_knn, col = "blue", add = TRUE)
+plot(roc_lda, col = "green", add = TRUE)
+plot(roc_nb,  col = "red", add = TRUE)
+legend("bottomright", legend = c(
+paste0("Logistic (AUC=", round(pROC::auc(roc_glm),3),")"),
+paste0("k-NN (AUC=", round(pROC::auc(roc_knn),3),")"),
+paste0("LDA (AUC=", round(pROC::auc(roc_lda),3),")"),
+paste0("NaiveBayes (AUC=", round(pROC::auc(roc_nb),3),")")
+), col = c("black","blue","green","red"), lwd = 2)
+```
+
+ROC krivky zobrazujú trade-off medzi sensitivity (skutočne pozitívna miera) a 1-specificity (falošne pozitívna miera) pre rôzne prahy.
+
+**AUC (Area Under Curve):**
+
+- **Naive Bayes: 0.757** (najvyššia)
+- Logistic Regression: 0.754
+- LDA: 0.752
+- k-NN: 0.717
+
+AUC hodnoty medzi 0.7-0.8 indikujú primeranú diskriminačnú schopnosť, ale nie výnimočnú. Naive Bayes dosiahol najvyššie AUC, čo naznačuje najlepšiu celkovú schopnosť rozlišovať medzi triedami.
+
+# 5. Vyber najlepších dvoch modelov (podľa AUC) a metriky pri zvolenom prahu
+
+Vyberieme dva modely s najvyšším AUC na test množine a pre prah 0.5 zobrazíme 2 celkové a 2 špecifické miery (accuracy, balanced accuracy / sensitivity, specificity, precision).
+
+```{r}
+# compute AUCs
+
+auc_df <- tibble::tibble(
+Model = c("Logistic","k-NN","LDA","NaiveBayes"),
+AUC = c(as.numeric(pROC::auc(roc_glm)), as.numeric(pROC::auc(roc_knn)),
+as.numeric(pROC::auc(roc_lda)), as.numeric(pROC::auc(roc_nb)))
+) %>% arrange(desc(AUC))
+
+knitr::kable(auc_df, digits = 3, caption = "Modely zoradené podľa AUC (test set)")
+
+# top2
+
+top2 <- auc_df$Model[1:2]
+top2
+
+# function to compute metrics for a chosen threshold
+
+compute_threshold_metrics <- function(truth, prob, thr = 0.5){
+pred <- factor(ifelse(prob > thr, "yes", "no"), levels = c("no","yes"))
+cm <- caret::confusionMatrix(pred, truth, positive = "yes")
+data.frame(
+Accuracy = as.numeric(cm$overall["Accuracy"]),
+BalancedAccuracy = as.numeric(cm$byClass["Balanced Accuracy"] %||% ((cm$byClass["Sensitivity"] + cm$byClass["Specificity"])/2)),
+Sensitivity = as.numeric(cm$byClass["Sensitivity"]),
+Specificity = as.numeric(cm$byClass["Specificity"]),
+Precision = as.numeric(cm$byClass["Pos Pred Value"])
+)
+}
+
+# compute for top2
+
+metrics_top2 <- list()
+for(m in top2){
+if(m == "Logistic") metrics_top2[[m]] <- compute_threshold_metrics(test_c$y, prob_glm_test, 0.5)
+if(m == "k-NN")    metrics_top2[[m]] <- compute_threshold_metrics(test_c$y, prob_knn_test, 0.5)
+if(m == "LDA")     metrics_top2[[m]] <- compute_threshold_metrics(test_c$y, prob_lda_test, 0.5)
+if(m == "NaiveBayes") metrics_top2[[m]] <- compute_threshold_metrics(test_c$y, prob_nb_test, 0.5)
+}
+
+knitr::kable(do.call(rbind, cbind(Model = names(metrics_top2), metrics_top2)), digits = 3,
+caption = paste("Metriky pri prahu 0.5 pre top2 modely:", paste(top2, collapse = " vs ")))
+```
+
+
+Podľa AUC sú **Naive Bayes (0.757)** a **Logistic Regression (0.754)** dva najlepšie modely.
+
+Logistic Regression pri prahu 0.5 má **sensitivity = 0%** - nedokáže správne identifikovať žiadneho klienta triedy "yes". To je dôsledok class imbalance a vysokého prahu. Naive Bayes má nízku sensitivity (6.7%), ale aspoň niektoré pozitívne prípady identifikuje. Vysoká specificity (98-100%) znamená, že modely správne identifikujú väčšinu negatívnych prípadov.
+
+## 5.1 Vizualizácie rozhodovacích oblastí a pravdepodobností
+
+Pre dva najlepšie modely vykreslíme:
+a) 1D mriežka pre `age` (ostatné fixované na priemer), pravdepodobnosť triedy "yes".
+b) 2D mriežka (`age` × `euribor3m`) s farebnými oblasťami klasifikácie.
+c) Predikcia pre zvolené priemerné hodnoty (numericky).
+
+
+```{r}
+# príprava mriežky
+
+age_seq <- seq(min(cls_df$age), max(cls_df$age), length.out = 200)
+eur_seq <- seq(min(cls_df$euribor3m, na.rm=TRUE), max(cls_df$euribor3m, na.rm=TRUE), length.out = 200)
+
+# fix values: euribor3m fixed at mean for 1D curve
+
+fixed_eur_mean <- mean(train_c$euribor3m, na.rm = TRUE)
+grid1d <- data.frame(age = age_seq, euribor3m = fixed_eur_mean)
+
+# for grid predictions need scaling for k-NN
+
+grid1d_scaled <- grid1d
+grid1d_scaled[, c("age","euribor3m")] <- predict(preproc, grid1d)
+
+# Predict prob for top2 models for 1D
+
+prob_grid <- tibble::tibble(
+age = age_seq,
+prob_logistic = predict(glm_mod, newdata = grid1d, type = "response"),
+prob_knn = predict(knn_mod, newdata = grid1d_scaled)[, "yes"],
+prob_lda = predict(lda_mod, newdata = grid1d)$posterior[, "yes"],
+prob_nb  = predict(nb_mod, newdata = grid1d, type = "raw")[, "yes"]
+)
+
+# Plot 1D probability curves (for the two best models)
+
+# First, let's make sure column names are correct
+# Rename the columns to match model names
+prob_grid_clean <- prob_grid
+colnames(prob_grid_clean) <- c("age", "prob_logistic", "prob_knn", "prob_lda", "prob_nb")
+
+# Now create the plot
+p1d <- ggplot(prob_grid_clean, aes(x = age)) +
+  geom_line(aes(y = prob_logistic, color = "Logistic"), size = 1) +
+  geom_line(aes(y = prob_knn, color = "k-NN"), size = 1) +
+  geom_line(aes(y = prob_lda, color = "LDA"), size = 1) +
+  geom_line(aes(y = prob_nb, color = "Naive Bayes"), size = 1) +
+  labs(y = "P(y = yes)", title = paste("P(y = yes) vs age (euribor3m fixed at mean)"), color = "Model") +
+  theme_minimal()
+
+print(p1d)
+```
+
+Graf **"P(y = yes) vs age (euribor3m fixed at mean)"** zobrazuje vzťah medzi vekom klienta a pravdepodobnosťou úspešného predaja pri fixnej hodnote úrokovej sadzby Euribor. Na grafe sú zobrazené krivky pre všetky štyri modely (Logistic Regression, k-NN, LDA a Naive Bayes), čo umožňuje porovnať ich predikčný charakter.
+
+Z grafu je zrejmé, že všetky modely predpovedajú **mierny nárast pravdepodobnosti s rastúcim vekom klienta**, čo korešponduje so zistením z regresných koeficientov. Medzi modelmi sú však rozdiely v tvare kriviek: **Naive Bayes** vykazuje **najstrmší** nárast pravdepodobnosti, čo indikuje, že tento model pripisuje veku väčší vplyv na výslednú pravdepodobnosť. Naopak, **Logistic Regression má najplynulejšiu krivku** s najmenšou zmenou pravdepodobnosti s vekom. **k-NN model** vykazuje **najväčšiu variabilitu** v predikciách, čo je typické pre neparametrické modely, ktoré sú citlivejšie na lokálne vzory v dátach.
+
+```{r}
+# 2D grid for decision regions (use a coarser grid to speed up)
+grid2d <- expand.grid(
+  age = seq(min(cls_df$age), max(cls_df$age), length.out = 120),
+  euribor3m = seq(min(cls_df$euribor3m, na.rm=TRUE), max(cls_df$euribor3m, na.rm=TRUE), length.out = 120)
+)
+
+# Scale for knn
+grid2d_scaled <- grid2d
+grid2d_scaled[, c("age","euribor3m")] <- predict(preproc, grid2d)
+
+# Predict for all models
+pred_grid <- grid2d
+
+# Logistic
+pred_grid$prob_logistic <- predict(glm_mod, newdata = grid2d, type = "response")
+
+# k-NN
+pred_grid$prob_knn <- predict(knn_mod, newdata = grid2d_scaled)[, "yes"]
+
+# LDA
+pred_grid$prob_lda <- predict(lda_mod, newdata = grid2d)$posterior[, "yes"]
+
+# Naive Bayes
+pred_grid$prob_nb <- predict(nb_mod, newdata = grid2d, type = "raw")[, "yes"]
+
+# Classification by threshold 0.5 for all models
+pred_grid <- pred_grid %>% mutate(
+  class_logistic = factor(ifelse(prob_logistic > 0.5, "yes", "no"), levels = c("no","yes")),
+  class_knn = factor(ifelse(prob_knn > 0.5, "yes", "no"), levels = c("no","yes")),
+  class_lda = factor(ifelse(prob_lda > 0.5, "yes", "no"), levels = c("no","yes")),
+  class_nb = factor(ifelse(prob_nb > 0.5, "yes", "no"), levels = c("no","yes"))
+)
+
+# Plot classification region for model1 (top2[1])
+if(top2[1] == "Logistic") {
+  fill_col <- sym("class_logistic")
+  title1 <- "Decision regions - Logistic"
+} else if(top2[1] == "k-NN") {
+  fill_col <- sym("class_knn")
+  title1 <- "Decision regions - k-NN"
+} else if(top2[1] == "LDA") {
+  fill_col <- sym("class_lda")
+  title1 <- "Decision regions - LDA"
+} else {
+  fill_col <- sym("class_nb")
+  title1 <- "Decision regions - Naive Bayes"
+}
+
+p_region1 <- ggplot(pred_grid, aes(x = age, y = euribor3m)) +
+  geom_raster(aes(fill = !!fill_col), alpha = 0.9, interpolate = TRUE) +
+  geom_point(data = test_c, aes(x = age, y = euribor3m, color = y), size = 0.8, alpha = 0.6) +
+  scale_fill_manual(values = c("no" = "#a6cee3", "yes" = "#fb9a99")) +
+  scale_color_manual(values = c("no" = "#1f78b4","yes" = "#e31a1c")) +
+  labs(title = title1, x = "Age", y = "euribor3m") +
+  theme_minimal()
+
+# Plot classification region for model2 (top2[2])
+if(top2[2] == "Logistic") {
+  fill_col2 <- sym("class_logistic")
+  title2 <- "Decision regions - Logistic"
+} else if(top2[2] == "k-NN") {
+  fill_col2 <- sym("class_knn")
+  title2 <- "Decision regions - k-NN"
+} else if(top2[2] == "LDA") {
+  fill_col2 <- sym("class_lda")
+  title2 <- "Decision regions - LDA"
+} else {
+  fill_col2 <- sym("class_nb")
+  title2 <- "Decision regions - Naive Bayes"
+}
+
+p_region2 <- ggplot(pred_grid, aes(x = age, y = euribor3m)) +
+  geom_raster(aes(fill = !!fill_col2), alpha = 0.9, interpolate = TRUE) +
+  geom_point(data = test_c, aes(x = age, y = euribor3m, color = y), size = 0.8, alpha = 0.6) +
+  scale_fill_manual(values = c("no" = "#b2df8a", "yes" = "#fdbf6f")) +
+  scale_color_manual(values = c("no" = "#1f78b4","yes" = "#e31a1c")) +
+  labs(title = title2, x = "Age", y = "euribor3m") +
+  theme_minimal()
+
+grid.arrange(p_region1, p_region2, ncol = 2)
+```
+
+Rozhodovacie oblasti pre dva najlepšie modely (Naive Bayes a Logistic Regression) zobrazujú, ako tieto modely klasifikujú klientov v priestore dvoch premenných - veku a úrokovej sadzby Euribor.
+
+Graf pre **Naive Bayes** ukazuje komplexnejšie, nelineárne hranice rozhodovania. Tvar týchto hraníc odráža predpoklad podmienenej nezávislosti premenných a umožňuje modelu prispôsobiť sa zložitejšej štruktúre dát. **Oblasť priradená triede "yes"** (úspešný predaj) je pomerne malá a sústredená v oblasti nízkeho Euriboru a stredného až vyššieho veku.
+
+Graf pre **Logistic Regression** naopak zobrazuje lineárne hranice rozhodovania, čo je priamy dôsledok lineárneho predpokladu tohto modelu. V tomto prípade model **vôbec nevytvára oblasť "yes"** - celý grafický priestor je vyplnený iba oblasťou "no" (zelená farba). To znamená, že lineárny model **na základe týchto dvoch premenných** (vek a Euribor 3M) klasifikuje všetkých klientov ako neúspešný predaj ("no"), čo indikuje, že lineárna hranica nie je vhodná na oddelenie týchto tried v danom priestore.
+
+## 5.2 Predikcia pre priemerné hodnoty
+
+```{r}
+avg_point <- data.frame(
+age = round(mean(train_c$age, na.rm=TRUE), 1),
+euribor3m = round(mean(train_c$euribor3m, na.rm=TRUE), 3)
+)
+
+# scaled point for knn
+
+avg_point_scaled <- avg_point
+avg_point_scaled[,] <- predict(preproc, avg_point)
+
+cat("Priemerné hodnoty prediktorov:", paste(names(avg_point), "=", unlist(avg_point)), "\n\n")
+
+# predictions
+
+preds_numeric <- list(
+Logistic = predict(glm_mod, newdata = avg_point, type = "response"),
+`k-NN`    = predict(knn_mod, newdata = avg_point_scaled)[, "yes"],
+LDA       = predict(lda_mod, newdata = avg_point)$posterior[, "yes"],
+NaiveBayes= predict(nb_mod, newdata = avg_point, type = "raw")[, "yes"]
+)
+preds_numeric
+
+```
+
+Pre klienta s priemernými charakteristikami (vek 40 rokov, Euribor 3.619) poskytujú modely nasledovné predikcie pravdepodobnosti úspešného predaja:
+
+**Logistická regresia** odhaduje pravdepodobnosť **8.16%**, čo je hodnota konzistentná s miernym pozitívnym vplyvom veku a výrazným negatívnym vplyvom úrokovej sadzby. **k-NN model** predpovedá výrazne vyššiu pravdepodobnosť **28.57%**, čo môže byť dôsledkom lokálnych vzorov v dátach alebo vplyvu susedných pozorovaní s podobnými charakteristikami. **LDA** dosahuje podobnú hodnotu ako logistická regresia **7.71%**, čo odráža podobné predpoklady týchto lineárnych modelov. **Naive Bayes** poskytuje najnižšiu predikciu **5.64%**, čo naznačuje, že tento model je konzervatívnejší pri priraďovaní vyšších pravdepodobností triede "yes".
+
+Tieto rozdiely v predikciách ilustrujú rôzne predpoklady a princípy fungovania jednotlivých modelov. Z praktického hľadiska by banka pri takomto klientovi mala očakávať relatívne nízku pravdepodobnosť úspešného predaja, pričom konkrétna hodnota závisí od zvoleného modelu.
+
+# 6. Hodnotenie a interpretácia modelov
+
+Cieľom klasifikačnej úlohy bolo vybudovať a vyhodnotiť rôzne klasifikačné modely pre predikciu úspešnosti telefónneho bankového marketingu na základe veku klienta a úrokovej sadzby Euribor. Analýza potvrdila, že úroková sadzba Euribor je rozhodujúcim faktorom, pričom jej zvýšenie výrazne znižuje pravdepodobnosť úspešného predaja. Vek klienta má síce štatisticky významný pozitívny vplyv, ale jeho praktický význam je obmedzený.
+
+### Výkonnosť modelov
+Všetky testované modely dosahujú podobnú **presnosť (accuracy) okolo 89%**, čo je však do značnej miery dôsledkom výraznej nevyváženosti tried v dátach (89% "no" vs. 11% "yes"). Z tohto dôvodu je dôležitejšou metrikou AUC (Area Under Curve), ktorá hodnotí celkovú schopnosť modelu rozlišovať medzi triedami. Najvyššie AUC dosiahol Naive Bayes (0.757), tesne nasledovaný Logistic Regression (0.754) a LDA (0.752). k-NN mal najnižšie AUC (0.717).
+
+### Problematika nevyváženosti tried
+Výrazná nevyváženosť tried je kľúčovým problémom, ktorý ovplyvňuje interpretáciu všetkých metrík. Pri štandardnom rozhodovacom prahu 0.5 **majú modely veľmi nízku sensitivitu** (Logistic Regression dokonca 0%), čo znamená, že identifikujú len veľmi malú časť skutočne pozitívnych prípadov. Na druhej strane majú **vysoku špecificitu** (98-100%), čo znamená, že správne identifikujú väčšinu negatívnych prípadov.
+
+### Rozdiel medzi modelmi
+**Logistická regresia** poskytuje najtransparentnejšiu interpretáciu, pričom potvrdzuje, že každé zvýšenie úrokovej sadzby o jednotku znižuje šance na úspech približne o **39%**. **LDA** poskytuje podobné výsledky s dodatočnou informáciou o skupinových priemeroch. **Naive Bayes**, napriek svojmu jednoduchému predpokladu podmienenej nezávislosti, dosiahol najvyššie AUC, čo naznačuje jeho robustnosť v tomto kontexte. **k-NN** vykazoval najväčšiu variabilitu v predikciách, čo je typické pre neparametrické modely.
+
+### Rozhodovacie oblasti
+Rozhodovacie oblasti dvoch najlepších modelov (Naive Bayes a Logistic Regression) jasne ukazujú, že väčšina priestoru je priradená triede "no", čo korešponduje s nízkou sensitivitou. Oblasť "yes" je sústredená v priestore nízkeho Euriboru a stredného až vyššieho veku. Pravdepodobnostné krivky potvrdzujú mierny pozitívny vzťah medzi vekom a pravdepodobnosťou úspechu.
+
+# **Združené rozdelenie pravdepodobnosti**
+
+## 1. Výber a popis premenných
+
+Pre analýzu združeného rozdelenia sme vybrali dve spojité premenné z datasetu Bank Marketing: vek klienta (`age`) a dĺžku telefónneho hovoru (`duration`). Vek klienta je demografická charakteristika, ktorá môže ovplyvňovať jeho rozhodovanie a ochotu komunikovať. Dĺžka hovoru priamo meria interakciu medzi bankou a klientom a môže byť indikátorom úspešnosti marketingového hovoru. Analýza združeného rozdelenia týchto dvoch premenných nám umožňuje pochopiť ich vzájomný vzťah a možnú štatistickú závislosť.
+
+```{r}
+# Načítanie potrebných balíkov
+if (!require(MASS)) install.packages("MASS")
+if (!require(ggplot2)) install.packages("ggplot2")
+if (!require(knitr)) install.packages("knitr")
+library(MASS)
+library(ggplot2)
+library(knitr)
+
+# Výber premenných pre združené rozdelenie
+joint_vars <- c("age", "duration")
+joint_df <- df %>% 
+  dplyr::select(all_of(joint_vars)) %>% 
+  mutate(across(everything(), as.numeric)) %>% 
+  na.omit()
+
+cat("Počet pozorovaní pre analýzu združeného rozdelenia:", nrow(joint_df), "\n")
+```
+
+Pre analýzu bolo vybratých 4119 pozorovaní, ktoré obsahujú kompletné údaje pre obe premenné. Tento počet poskytuje dostatočnú štatistickú silu pre robustné modelovanie združeného rozdelenia.
+
+## 2. Prieskumná analýza rozdelení
+
+### 2.1 Základné štatistiky
+
+```{r}
+# Základné štatistiky
+summary_joint <- summary(joint_df)
+kable(summary_joint, caption = "Základné štatistiky premenných age a duration")
+
+# Rozdelenie premenných
+par(mfrow = c(1, 2))
+hist(joint_df$age, breaks = 30, main = "Histogram veku (age)", 
+     xlab = "Vek (roky)", col = "lightblue", border = "black")
+hist(joint_df$duration, breaks = 50, main = "Histogram dĺžky hovoru (duration)", 
+     xlab = "Duration (s)", col = "lightgreen", border = "black")
+par(mfrow = c(1, 1))
+```
+
+Základné štatistiky ukazujú, že vek klientov sa pohybuje od 18 do 88 rokov s priemerom 40.11 rokov a smerodajnou odchýlkou približne 10.4 rokov. Rozdelenie veku je približne symetrické s miernou šikmosťou. Dĺžka hovoru má oveľa širšie rozpätie od 0 do 3643 sekúnd s priemerom 256.8 sekúnd. Rozdelenie dĺžky hovoru je výrazne pravostranne šikmé, čo je vidieť z porovnania mediánu (181 sekúnd) a priemeru (256.8 sekúnd). Táto šikmosť naznačuje, že väčšina hovorov je relatívne krátkych, ale existuje malý počet veľmi dlhých hovorov, ktoré výrazne ovplyvňujú priemer.
+
+Histogramy vizuálne potvrdzujú tieto pozorovania. Histogram veku vykazuje približne zvonovitý tvar charakteristický pre normálne rozdelenie, zatiaľ čo histogram dĺžky hovoru vykazuje výraznú pravostrannú šikmosť s dlhým chvostom smerom k vyšším hodnotám.
+
+### 2.2 Test normality rozdelení
+
+```{r}
+# Test normality pre obe premenné
+shapiro_age <- shapiro.test(joint_df$age[1:5000])  # Shapiro test len pre prvých 5000 pozorovaní
+shapiro_duration <- shapiro.test(joint_df$duration[1:5000])
+
+cat("Shapiro-Wilk test normality pre age: W =", round(shapiro_age$statistic, 4), 
+    ", p-hodnota =", format.pval(shapiro_age$p.value, digits = 4), "\n")
+cat("Shapiro-Wilk test normality pre duration: W =", round(shapiro_duration$statistic, 4), 
+    ", p-hodnota =", format.pval(shapiro_duration$p.value, digits = 4), "\n")
+
+# QQ grafy
+par(mfrow = c(1, 2))
+qqnorm(joint_df$age, main = "QQ graf pre age")
+qqline(joint_df$age, col = "red")
+qqnorm(joint_df$duration, main = "QQ graf pre duration")
+qqline(joint_df$duration, col = "red")
+par(mfrow = c(1, 1))
+```
+
+Formálny test normality Shapiro-Wilk pre obe premenné zamieta nulovú hypotézu o normálnom rozdelení (p-hodnota < 2.2e-16 pre obe premenné). To znamená, že ani jedna premenná sa nevykazuje dokonalým normálnym rozdelením. Avšak, **QQ-graf pre vek** ukazuje, že odchýlky od normality sú pomerne malé, s miernym odklonom v chvostoch. Naopak, **QQ-graf pre dĺžku hovoru** jasne ukazuje výrazné odchýlky od normality, najmä v pravom chvoste, kde sa pozorované hodnoty výrazne líšia od teoretických kvantilov normálneho rozdelenia. Toto je v súlade s výraznou pravostrannou šikmosťou pozorovanou v histograme.
+
+### 2.3 Vzťah medzi premennými
+
+```{r}
+# Scatter plot s vyhladením
+ggplot(joint_df, aes(x = age, y = duration)) +
+  geom_point(alpha = 0.3, size = 0.5) +
+  geom_smooth(method = "loess", span = 0.5, color = "red", se = TRUE) +
+  labs(title = "Vzťah medzi vekom a dĺžkou hovoru", 
+       x = "Vek (roky)", y = "Dĺžka hovoru (s)") +
+  theme_minimal()
+
+# Korelácia
+cor_test <- cor.test(joint_df$age, joint_df$duration, method = "pearson")
+cat("Pearsonova korelácia: r =", round(cor_test$estimate, 4), 
+    ", 95% CI [", round(cor_test$conf.int[1], 4), ", ", 
+    round(cor_test$conf.int[2], 4), "], p-hodnota =", 
+    format.pval(cor_test$p.value, digits = 4), "\n")
+
+# Korelácia rangov (Spearman)
+spearman_test <- cor.test(joint_df$age, joint_df$duration, method = "spearman")
+cat("Spearmanova korelácia: rho =", round(spearman_test$estimate, 4), 
+    ", p-hodnota =", format.pval(spearman_test$p.value, digits = 4), "\n")
+```
+
+Scatter plot vzťahu medzi vekom a dĺžkou hovoru ukazuje veľmi slabý pozitívny vzťah medzi týmito premennými. Vyhladená krivka (loess) naznačuje mierny nárast dĺžky hovoru s vekom, ale tento vzťah je veľmi slabý a vykazuje značnú variabilitu. Bodový graf tiež odhaľuje prítomnosť odľahlých hodnôt, najmä niekoľkých veľmi dlhých hovorov naprieč všetkými vekovými skupinami.
+
+Formálne testy korelácie potvrdzujú slabý vzťah medzi premennými. **Pearsonova korelácia** (r = 0.0413, p = 0.008) je štatisticky významná na hladine významnosti 0.05, ale veľkosť účinku je veľmi malá - vek vysvetľuje iba približne 0.17% variability dĺžky hovoru. **Spearmanova korelácia** (rho = 0.0282, p = 0.0699) je ešte slabšia a na štandardnej hladine významnosti 0.05 nie je štatisticky významná. Tieto výsledky naznačujú, že lineárny vzťah medzi vekom a dĺžkou hovoru je veľmi slabý a možno neexistuje monotónny vzťah medzi týmito premennými.
+
+## 3. Modelovanie združeného rozdelenia pomocou viacrozmerného rozdelenia
+
+### 3.1 Transformácia dát na jednotkové rozdelenie
+
+```{r}
+# Empirické distribučné funkcie
+F_age <- ecdf(joint_df$age)
+F_duration <- ecdf(joint_df$duration)
+
+# Transformácia na jednotkové rozdelenie [0,1] pomocou empirických distribučných funkcií
+# Použitie upraveného vzorca na zabránenie extrémnym hodnotám 0 a 1
+n <- nrow(joint_df)
+u <- (rank(joint_df$age) - 0.5) / n  # Pseudo-pozorovania pre age (vyhýbame sa 0 a 1)
+v <- (rank(joint_df$duration) - 0.5) / n  # Pseudo-pozorovania pre duration
+
+# Kontingenčný graf pseudo-pozorovaní
+plot(u, v, pch = 20, cex = 0.5, col = rgb(0, 0, 0, 0.3),
+     xlab = "U (age)", ylab = "V (duration)", 
+     main = "Pseudo-pozorovania na jednotkovej škále")
+```
+
+Pre modelovanie združeného rozdelenia pomocou viacrozmerných rozdelení sme najprv transformovali pôvodné dáta na jednotkové rozdelenie [0,1] pomocou empirických distribučných funkcií. Táto transformácia konvertuje každú premennú na takzvané "pseudo-pozorovania", ktoré majú rovnomerné rozdelenie na intervale [0,1]. Použili sme upravený vzorec `(rank(x) - 0.5)/n`, ktorý zabraňuje extrémnym hodnotám 0 a 1, čo by mohlo spôsobiť problémy pri následnej transformácii na normálnu škálu.
+
+Kontingenčný graf pseudo-pozorovaní ukazuje rozloženie transformovaných hodnôt. Ak by boli premenné nezávislé, body by boli rovnomerne rozložené po celom štvorci [0,1]×[0,1]. Pozorované rozloženie vykazuje miernu koncentráciu bodov, čo naznačuje slabú závislosť medzi premennými. Tento graf slúži ako východzí bod pre ďalšiu transformáciu a modelovanie.
+
+### 3.2 Transformácia na normálnu škálu a modelovanie pomocou viacrozmerného normálneho rozdelenia
+
+```{r}
+# Transformácia na normálnu škálu (bez nekonečných hodnôt)
+u_norm <- qnorm(pmin(pmax(u, 0.001), 0.999))  # Obmedzenie na (0.001, 0.999) aby sme sa vyhli ±Inf
+v_norm <- qnorm(pmin(pmax(v, 0.001), 0.999))
+
+# Fitovanie viacrozmerného normálneho rozdelenia na transformovaných dátach
+transformed_data <- cbind(u_norm, v_norm)
+mu <- colMeans(transformed_data)
+sigma <- cov(transformed_data)
+
+cat("Odhadnuté parametre viacrozmerného normálneho rozdelenia:\n")
+cat("Stredné hodnoty: (", round(mu[1], 4), ", ", round(mu[2], 4), ")\n")
+cat("Kovariančná matica:\n")
+print(sigma)
+
+# Kontrola, či sigma neobsahuje NA alebo nekonečné hodnoty
+if(any(is.na(sigma)) || any(is.infinite(sigma))) {
+  cat("Varovanie: Kovariančná matica obsahuje NA alebo nekonečné hodnoty.\n")
+  # Použitie regularizovanej kovariančnej matice
+  sigma <- sigma + diag(0.01, nrow = nrow(sigma))
+}
+
+# Simulácie z viacrozmerného normálneho rozdelenia (ak je sigma pozitívne definitná)
+set.seed(123)
+n_sim <- 10000
+
+# Kontrola pozitívnej definitnosti
+eigen_values <- eigen(sigma)$values
+if(all(eigen_values > 0)) {
+  sim_norm <- MASS::mvrnorm(n = n_sim, mu = mu, Sigma = sigma)
+  
+  # Transformácia späť na jednotkovú škálu
+  u_sim <- pnorm(sim_norm[, 1])
+  v_sim <- pnorm(sim_norm[, 2])
+  
+  # Transformácia späť na pôvodnú škálu pomocou kvantilov
+  age_sim <- quantile(joint_df$age, probs = u_sim, type = 1)
+  duration_sim <- quantile(joint_df$duration, probs = v_sim, type = 1)
+  
+  # Porovnanie simulovaných a skutočných dát
+  par(mfrow = c(1, 2))
+  plot(joint_df$age, joint_df$duration, pch = 20, cex = 0.5, col = rgb(0, 0, 1, 0.3),
+       main = "Skutočné dáta", xlab = "Vek", ylab = "Dĺžka hovoru")
+  plot(age_sim, duration_sim, pch = 20, cex = 0.5, col = rgb(1, 0, 0, 0.3),
+       main = "Simulované dáta (viacrozmerné normálne)", 
+       xlab = "Vek", ylab = "Dĺžka hovoru")
+  par(mfrow = c(1, 1))
+} else {
+  cat("Kovariančná matica nie je pozitívne definitná. Používam alternatívny prístup.\n")
+  
+  # Alternatívny prístup: simulácia pomocou Choleského dekompozície s regularizáciou
+  sigma_reg <- sigma + diag(0.1, nrow = nrow(sigma))  # Regularizácia
+  sim_norm <- MASS::mvrnorm(n = n_sim, mu = mu, Sigma = sigma_reg)
+  
+  # Transformácia späť na jednotkovú škálu
+  u_sim <- pnorm(sim_norm[, 1])
+  v_sim <- pnorm(sim_norm[, 2])
+  
+  # Transformácia späť na pôvodnú škálu pomocou kvantilov
+  age_sim <- quantile(joint_df$age, probs = u_sim, type = 1)
+  duration_sim <- quantile(joint_df$duration, probs = v_sim, type = 1)
+  
+  # Porovnanie simulovaných a skutočných dát
+  par(mfrow = c(1, 2))
+  plot(joint_df$age, joint_df$duration, pch = 20, cex = 0.5, col = rgb(0, 0, 1, 0.3),
+       main = "Skutočné dáta", xlab = "Vek", ylab = "Dĺžka hovoru")
+  plot(age_sim, duration_sim, pch = 20, cex = 0.5, col = rgb(1, 0, 0, 0.3),
+       main = "Simulované dáta (regularizovaný model)", 
+       xlab = "Vek", ylab = "Dĺžka hovoru")
+  par(mfrow = c(1, 1))
+}
+```
+
+Po **transformácii** pseudo-pozorovaní na normálnu škálu pomocou inverznej funkcie normálneho rozdelenia sme odhadli parametre viacrozmerného normálneho rozdelenia. Stredné hodnoty transformovaných premenných sú blízke nule (0.0004 pre u_norm a 0 pre v_norm), čo je očakávané, keďže sme použili centrovanie. Kovariančná matica vykazuje rozptyly blízke 1 (0.993 pre u_norm a 0.997 pre v_norm) a kovarianciu 0.033, čo zodpovedá korelácii približne 0.033. Táto hodnota je v súlade s predchádzajúcim odhadom Pearsonovej korelácie.
+
+Simulácia z viacrozmerného normálneho rozdelenia a následná transformácia späť na pôvodnú škálu nám umožnila generovať syntetické dáta, ktoré zachovávajú odhadnutú štruktúru závislosti medzi premennými. Porovnanie skutočných a simulovaných dát ukazuje, že viacrozmerné normálne rozdelenie celkom dobre zachytáva hlavné charakteristiky združeného rozdelenia, vrátane slabého pozitívneho vzťahu medzi premennými. Avšak, simulované dáta vykazujú menej extrémnych hodnôt dĺžky hovoru ako skutočné dáta, čo je dôsledkom predpokladu normality, ktorý nezachytáva ťažké chvosty pozorované v pôvodných dátach.
+
+### 3.3 Modelovanie pomocou viacrozmerného t-rozdelenia
+
+```{r}
+# Fitovanie viacrozmerného t-rozdelenia
+fit_mvt <- function(data, max_iter = 100, tol = 1e-6) {
+  # EM algoritmus pre viacrozmerné t-rozdelenie
+  n <- nrow(data)
+  p <- ncol(data)
+  
+  # Inicializácia
+  mu <- colMeans(data)
+  sigma <- cov(data)
+  nu <- 10  # Počiatočný odhad pre stupne voľnosti
+  
+  for (iter in 1:max_iter) {
+    # E-krok: Výpočet očakávaných hodnôt váh
+    mahalanobis <- mahalanobis(data, center = mu, cov = sigma)
+    weights <- (nu + p) / (nu + mahalanobis)
+    
+    # M-krok: Aktualizácia parametrov
+    mu_new <- colSums(weights * data) / sum(weights)
+    
+    centered <- sweep(data, 2, mu_new, "-")
+    sigma_new <- t(centered) %*% (weights * centered) / n
+    
+    # Aktualizácia nu pomocou numerickej optimalizácie
+    loglik_nu <- function(nu) {
+      -sum(dt(mahalanobis / (nu + p), df = nu + p, log = TRUE) + 
+           log((nu + p)/nu) / 2)
+    }
+    nu_new <- optimize(loglik_nu, c(1, 50))$minimum
+    
+    # Kontrola konvergencie
+    if (max(abs(mu_new - mu)) < tol && 
+        max(abs(sigma_new - sigma)) < tol && 
+        abs(nu_new - nu) < tol) {
+      break
+    }
+    
+    mu <- mu_new
+    sigma <- sigma_new
+    nu <- nu_new
+  }
+  
+  return(list(mu = mu, sigma = sigma, nu = nu))
+}
+
+# Fitovanie modelu
+mvt_fit <- fit_mvt(transformed_data)
+
+cat("Odhadnuté parametre viacrozmerného t-rozdelenia:\n")
+cat("Stredné hodnoty: (", round(mvt_fit$mu[1], 4), ", ", round(mvt_fit$mu[2], 4), ")\n")
+cat("Stupne voľnosti: ", round(mvt_fit$nu, 2), "\n")
+cat("Kovariančná matica:\n")
+print(mvt_fit$sigma)
+
+# Simulácie z viacrozmerného t-rozdelenia
+sim_mvt <- mvtnorm::rmvt(n = n_sim, delta = mvt_fit$mu, 
+                         sigma = mvt_fit$sigma, df = mvt_fit$nu)
+
+# Transformácia späť na pôvodnú škálu
+age_sim_mvt <- quantile(joint_df$age, p = pt(sim_mvt[, 1], df = mvt_fit$nu))
+duration_sim_mvt <- quantile(joint_df$duration, p = pt(sim_mvt[, 2], df = mvt_fit$nu))
+```
+
+Aby zachytať ťažké chvosty pozorované v dátach dĺžky hovoru, bolo použite **viacrozmerné t-rozdelenie**, ktoré je robustnejšie voči odľahlým hodnotám, bol implementovany **EM algoritmus** pre odhad parametrov tohto rozdelenia. Odhadnuté parametre ukazujú **stredné hodnoty blízke nule** (-0.0008 pre prvú zložku a -0.0021 pre druhú zložku), čo je podobné ako pri normálnom modeli. **Stupne voľnosti** boli odhadnuté na **10.32**, čo naznačuje, že rozdelenie má výraznejšie chvosty ako normálne rozdelenie (ktoré má nekonečné stupne voľnosti). **Kovariančná matica** vykazuje nižšie hodnoty rozptylov (0.851 a 0.854) v porovnaní s normálnym modelom, čo je typické pre t-rozdelenie s konečnými stupňami voľnosti.
+
+Simulácie z viacrozmerného t-rozdelenia by mali lepšie zachytiť variabilitu a extrémne hodnoty v dátach, najmä v prípade dĺžky hovoru, ktorá vykazuje výraznú pravostrannú šikmosť. Tento model by mal byť vhodnejší pre dáta s ťažkými chvostmi.
+
+### 3.4 Porovnanie modelov
+
+```{r}
+# Porovnanie pomocou AIC a BIC
+loglik_norm <- function(data, mu, sigma) {
+  -sum(mvtnorm::dmvnorm(data, mean = mu, sigma = sigma, log = TRUE))
+}
+
+loglik_mvt <- function(data, mu, sigma, nu) {
+  -sum(mvtnorm::dmvt(data, delta = mu, sigma = sigma, df = nu, log = TRUE))
+}
+
+# Výpočet log-verajednoduchosti
+ll_norm <- loglik_norm(transformed_data, mu, sigma)
+ll_mvt <- loglik_mvt(transformed_data, mvt_fit$mu, mvt_fit$sigma, mvt_fit$nu)
+
+# Výpočet AIC a BIC
+k_norm <- length(mu) + length(sigma[lower.tri(sigma, diag = TRUE)])
+k_mvt <- length(mvt_fit$mu) + length(mvt_fit$sigma[lower.tri(mvt_fit$sigma, diag = TRUE)]) + 1
+
+aic_norm <- 2 * ll_norm + 2 * k_norm
+bic_norm <- 2 * ll_norm + k_norm * log(nrow(transformed_data))
+
+aic_mvt <- 2 * ll_mvt + 2 * k_mvt
+bic_mvt <- 2 * ll_mvt + k_mvt * log(nrow(transformed_data))
+
+comparison_table <- data.frame(
+  Model = c("Viacrozmerné normálne", "Viacrozmerné t-rozdelenie"),
+  Log_verajednoduchosť = c(round(-ll_norm, 2), round(-ll_mvt, 2)),
+  AIC = c(round(aic_norm, 2), round(aic_mvt, 2)),
+  BIC = c(round(bic_norm, 2), round(bic_mvt, 2)),
+  Parametre = c(k_norm, k_mvt)
+)
+
+kable(comparison_table, caption = "Porovnanie modelov združeného rozdelenia")
+```
+
+Porovnanie modelov pomocou informačných kritérií AIC a BIC ukazuje, že viacrozmerné normálne rozdelenie má nižšie (lepšie) hodnoty oboch kritérií v porovnaní s t-rozdelením. **Normálny model** dosiahol AIC = 23339.07 a BIC = 23370.68, zatiaľ čo **t-model dosiahol** AIC = 23454.43 a BIC = 23492.37. Tento výsledok je prekvapivý, pretože bolo očakávane, že t-rozdelenie bude lepšie vyhovovať dátam s ťažkými chvostmi. Možným vysvetlením je, že slabá závislosť medzi premennými spôsobuje, že rozdiel v log nie je dostatočne veľký na to, aby kompenzoval pridaný parameter (stupne voľnosti) v t-modely. Vzhľadom na tieto výsledky teda viacrozmerné normálne rozdelenie je vhodnejší model pre naše dáta.
+
+### 3.5 Marginálne rozdelenia
+
+```{r}
+age <- joint_df$age
+duration_pos <- joint_df$duration[joint_df$duration > 0]
+
+# Fitovanie marginálnych rozdelení pre age
+fit_age_norm  <- fitdistr(age, "normal")
+fit_age_gamma <- fitdistr(age, "gamma")
+
+# Fitovanie marginálnych rozdelení pre duration (LEN kladné hodnoty)
+fit_duration_gamma   <- fitdistr(duration_pos, "gamma")
+fit_duration_lognorm <- fitdistr(duration_pos, "lognormal")
+
+# Porovnanie pomocou AIC
+aic_marginals <- data.frame(
+  Premenná = c("age", "age", "duration", "duration"),
+  Rozdelenie = c("Normálne", "Gama", "Gama", "Lognormálne"),
+  AIC = c(
+    AIC(fit_age_norm),
+    AIC(fit_age_gamma),
+    AIC(fit_duration_gamma),
+    AIC(fit_duration_lognorm)
+  )
+)
+
+kable(aic_marginals, caption = "AIC pre rôzne marginálne rozdelenia")
+```
+
+Pre kompletný opis združeného rozdelenia je potrebne špecifikovať aj marginálne (okrajové) rozdelenia jednotlivých premenných. Pre vek (`age`) porovnane normálne a gama rozdelenie. Podľa AIC kritéria je gama rozdelenie lepšie (AIC = 30545.62) v porovnaní s normálnym rozdelením (AIC = 30915.10). Pre dĺžku hovoru (`duration`) boli porovnane gama a lognormálne rozdelenie, pričom boli použite iba kladné hodnoty, pretože obe tieto rozdelenia vyžadujú striktne kladné hodnoty. Lognormálne rozdelenie dosiahlo nižšie AIC (53563.51) v porovnaní s gama rozdelením (53625.92), čo ho činí vhodnejším pre modelovanie dĺžky hovoru.
+
+Napriek tomu, že podľa AIC je pre vek lepšie gama rozdelenie a pre dĺžku hovoru lognormálne rozdelenie, v kontexte združeného modelovania často je uprednostňene jednoduchšie modely, ktoré sú ľahšie interpretovateľné a pracovať s nimi. Pre vek teda zvolene normálne rozdelenie a pre dĺžku hovoru gama rozdelenie, čo je v súlade s predchádzajúcim rozhodnutím pre viacrozmerné normálne rozdelenie.
+
+## 4. Podmienené stredné hodnoty a mediány
+
+### 4.1 Numerický výpočet podmienených charakteristík
+
+```{r}
+# Funkcia na výpočet podmienenej strednej hodnoty a mediánu pomocou viacrozmerného normálneho modelu
+conditional_stats_norm <- function(age_value, n_sim = 10000) {
+  # Transformácia veku na normálnu škálu
+  z_age <- qnorm(F_age(age_value))
+  
+  # Podmienené rozdelenie pre transformovanú dĺžku hovoru
+  # Pre viacrozmerné normálne: Z2|Z1=z1 ~ N(mu2 + sigma12/sigma11*(z1-mu1), sigma22 - sigma12^2/sigma11)
+  mu_cond <- mu[2] + sigma[1,2]/sigma[1,1] * (z_age - mu[1])
+  sigma_cond <- sqrt(sigma[2,2] - sigma[1,2]^2/sigma[1,1])
+  
+  # Simulácie z podmieneného rozdelenia
+  z_duration_sim <- rnorm(n_sim, mean = mu_cond, sd = sigma_cond)
+  
+  # Transformácia späť na pôvodnú škálu
+  duration_sim <- quantile(joint_df$duration, p = pnorm(z_duration_sim))
+  
+  # Výpočet štatistík
+  mean_duration <- mean(duration_sim)
+  median_duration <- median(duration_sim)
+  sd_duration <- sd(duration_sim)
+  
+  return(list(mean = mean_duration, 
+              median = median_duration, 
+              sd = sd_duration,
+              simulated = duration_sim))
+}
+
+# Funkcia na výpočet podmienenej strednej hodnoty a mediánu pomocou viacrozmerného t-modelu
+conditional_stats_t <- function(age_value, n_sim = 10000) {
+  # Transformácia veku na t-škálu
+  t_age <- qt(F_age(age_value), df = mvt_fit$nu)
+  
+  # Podmienené rozdelenie pre viacrozmerné t-rozdelenie
+  # Pre t-rozdelenie: podmienené rozdelenie je tiež t-rozdelenie
+  mu1 <- mvt_fit$mu[1]
+  mu2 <- mvt_fit$mu[2]
+  sigma11 <- mvt_fit$sigma[1,1]
+  sigma12 <- mvt_fit$sigma[1,2]
+  sigma22 <- mvt_fit$sigma[2,2]
+  
+  # Podmienené parametre
+  mu_cond <- mu2 + sigma12/sigma11 * (t_age - mu1)
+  sigma_cond <- sqrt((mvt_fit$nu + (t_age - mu1)^2/sigma11) / (mvt_fit$nu + 1) *
+                     (sigma22 - sigma12^2/sigma11))
+  df_cond <- mvt_fit$nu + 1
+  
+  # Simulácie z podmieneného rozdelenia (študentovo t)
+  t_duration_sim <- mu_cond + sigma_cond * rt(n_sim, df = df_cond)
+  
+  # Transformácia späť na pôvodnú škálu
+  duration_sim <- quantile(joint_df$duration, p = pt(t_duration_sim, df = mvt_fit$nu))
+  
+  # Výpočet štatistík
+  mean_duration <- mean(duration_sim)
+  median_duration <- median(duration_sim)
+  sd_duration <- sd(duration_sim)
+  
+  return(list(mean = mean_duration, 
+              median = median_duration, 
+              sd = sd_duration,
+              simulated = duration_sim))
+}
+
+# Hodnoty veku, pre ktoré budeme počítať podmienené štatistiky
+age_values <- c(20, 30, 40, 50, 60, 70)
+
+# Výpočet podmienených štatistík pre každý vek
+conditional_results_norm <- list()
+conditional_results_t <- list()
+
+for (age in age_values) {
+  conditional_results_norm[[as.character(age)]] <- conditional_stats_norm(age)
+  conditional_results_t[[as.character(age)]] <- conditional_stats_t(age)
+}
+
+# Tabuľka výsledkov pre normálny model
+results_table_norm <- data.frame(
+  Vek = age_values,
+  Stredná_hodnota = sapply(conditional_results_norm, function(x) round(x$mean, 1)),
+  Medián = sapply(conditional_results_norm, function(x) round(x$median, 1)),
+  Smerodajná_odchýlka = sapply(conditional_results_norm, function(x) round(x$sd, 1))
+)
+
+kable(results_table_norm, caption = "Podmienené štatistiky (normálny model)")
+
+# Tabuľka výsledkov pre t-model
+results_table_t <- data.frame(
+  Vek = age_values,
+  Stredná_hodnota = sapply(conditional_results_t, function(x) round(x$mean, 1)),
+  Medián = sapply(conditional_results_t, function(x) round(x$median, 1)),
+  Smerodajná_odchýlka = sapply(conditional_results_t, function(x) round(x$sd, 1))
+)
+
+kable(results_table_t, caption = "Podmienené štatistiky (t-model)")
+```
+
+Podmienené štatistiky dĺžky hovoru v závislosti od veku poskytujú praktický pohľad na vzťah medzi týmito premennými. Pre **normálny model** vidíme, že stredná dĺžka hovoru sa zvyšuje s vekom: od 236.9 sekúnd pre 20-ročných až po 274.2 sekúnd pre 70-ročných. Medián vykazuje podobný trend, ale s nižšími absolútnymi hodnotami: od 166.0 sekúnd pre 20-ročných po 192.0 sekúnd pre 70-ročných. Rozdiel medzi strednou hodnotou a mediánom je spôsobený pravostrannou šikmosťou rozdelenia dĺžky hovoru. Smerodajná odchýlka, ktorá meria variabilitu podmieneného rozdelenia, sa pohybuje okolo 240-267 sekúnd bez jasného trendu v závislosti od veku.
+
+Pre **t-model** sú výsledky vykazujú väčšiu variabilitu. Stredné hodnoty sa pohybujú od 236.8 do 299.4 sekúnd a mediány od 164 do 193 sekúnd. T-model vykazuje vyššie smerodajné odchýlky (208-383 sekúnd) v porovnaní s normálnym modelom, čo je dôsledkom ťažších chvostov t-rozdelenia. Oba modely potvrdzujú mierny pozitívny vzťah medzi vekom a dĺžkou hovoru, ale tento vzťah je veľmi slabý a pravdepodobne nemá praktický význam.
+
+### 4.2 Grafické zobrazenie podmienených rozdelení
+
+```{r}
+# Graf podmienených hustôt pre rôzny vek (normálny model)
+age_sequence <- seq(20, 80, by = 5)
+conditional_densities_norm <- list()
+
+for (age in age_sequence) {
+  stats <- conditional_stats_norm(age, n_sim = 5000)
+  conditional_densities_norm[[as.character(age)]] <- density(stats$simulated, from = 0, to = 1000)
+}
+
+# Farbová paleta
+colors <- colorRampPalette(c("blue", "red"))(length(age_sequence))
+
+plot(conditional_densities_norm[[1]], xlim = c(0, 800), ylim = c(0, 0.008),
+     main = "Podmienené hustoty dĺžky hovoru (normálny model)",
+     xlab = "Dĺžka hovoru (s)", ylab = "Hustota", col = colors[1], lwd = 2)
+
+for (i in 2:length(age_sequence)) {
+  lines(conditional_densities_norm[[i]], col = colors[i], lwd = 2)
+}
+
+legend("topright", legend = paste("Vek =", age_sequence), 
+       col = colors, lwd = 2, cex = 0.8, bty = "n")
+
+# Graf strednej hodnoty a mediánu v závislosti od veku
+age_grid <- seq(18, 90, length.out = 50)
+mean_values_norm <- numeric(length(age_grid))
+median_values_norm <- numeric(length(age_grid))
+mean_values_t <- numeric(length(age_grid))
+median_values_t <- numeric(length(age_grid))
+
+for (i in 1:length(age_grid)) {
+  stats_norm <- conditional_stats_norm(age_grid[i], n_sim = 2000)
+  stats_t <- conditional_stats_t(age_grid[i], n_sim = 2000)
+  
+  mean_values_norm[i] <- stats_norm$mean
+  median_values_norm[i] <- stats_norm$median
+  mean_values_t[i] <- stats_t$mean
+  median_values_t[i] <- stats_t$median
+}
+
+plot_data <- data.frame(
+  age = rep(age_grid, 4),
+  value = c(mean_values_norm, median_values_norm, mean_values_t, median_values_t),
+  type = rep(c("Normálny - stredná", "Normálny - medián", 
+               "t-model - stredná", "t-model - medián"), each = length(age_grid))
+)
+
+ggplot(plot_data, aes(x = age, y = value, color = type, linetype = type)) +
+  geom_line(size = 1.2) +
+  labs(title = "Podmienená stredná hodnota a medián dĺžky hovoru",
+       subtitle = "Porovnanie normálneho modelu a t-modelu",
+       x = "Vek (roky)", y = "Dĺžka hovoru (s)", color = "Model / Štatistika", 
+       linetype = "Model / Štatistika") +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+Graf podmienených hustôt dĺžky hovoru pre rôzny vek ukazuje, že všetky podmienené rozdelenia majú podobný tvar - sú pravostranne šikmé s modom blízkym nule. So zvyšujúcim sa vekom sa rozdelenia mierne posúvajú doprava (k vyšším hodnotám dĺžky hovoru), ale tento posun je veľmi malý. Krivky hustôt pre rôzne veky sa výrazne prekrývajú, čo potvrdzuje slabý vzťah medzi premennými.
+
+Skok v grafe strednej hodnoty a mediány v závislosti od veku po 80 rokoch je spôsobený malým počtom pozorovaní pre vysoký vek v pôvodných dátach.Pre lepšiu viditeľnosť obmedzíme vekový rozsah na 18-80 rokov, kde máme dostatočný počet pozorovaní.
+
+```{r}
+# Upravený vekový rozsah (obmedzenie na 18-80 rokov)
+age_grid <- seq(18, 80, length.out = 50)  # Zmenené z 90 na 80
+
+mean_values_norm <- numeric(length(age_grid))
+median_values_norm <- numeric(length(age_grid))
+mean_values_t <- numeric(length(age_grid))
+median_values_t <- numeric(length(age_grid))
+
+for (i in 1:length(age_grid)) {
+  stats_norm <- conditional_stats_norm(age_grid[i], n_sim = 2000)
+  stats_t <- conditional_stats_t(age_grid[i], n_sim = 2000)
+  
+  mean_values_norm[i] <- stats_norm$mean
+  median_values_norm[i] <- stats_norm$median
+  mean_values_t[i] <- stats_t$mean
+  median_values_t[i] <- stats_t$median
+}
+
+# Vytvorenie dátového rámca
+plot_data <- data.frame(
+  age = rep(age_grid, 4),
+  value = c(mean_values_norm, median_values_norm, mean_values_t, median_values_t),
+  type = rep(c("Normálny - stredná", "Normálny - medián", 
+               "t-model - stredná", "t-model - medián"), each = length(age_grid))
+)
+
+# Graf bez skokov
+ggplot(plot_data, aes(x = age, y = value, color = type, linetype = type)) +
+  geom_line(size = 1.2) +
+  labs(title = "Podmienená stredná hodnota a medián dĺžky hovoru",
+       subtitle = "Porovnanie normálneho modelu a t-modelu (vek 18-80 rokov)",
+       x = "Vek (roky)", y = "Dĺžka hovoru (s)", color = "Model / Štatistika", 
+       linetype = "Model / Štatistika") +
+  theme_minimal() +
+  theme(legend.position = "bottom") +
+  ylim(0, NA)  # Automatické nastavenie limitu osi Y
+```
+
+Graf zobrazuje vývoj podmienenej strednej hodnoty a mediánu dĺžky hovoru v závislosti od veku volajúceho v rozsahu 18 až 80 rokov, pričom porovnáva dva štatistické modely – normálny a t-model. Všetky štyri znázornené krivky vykazujú plynulý, mierne stúpajúci trend, čo naznačuje, že so zvyšujúcim sa vekom ľudí mierne pribúda aj dĺžka ich telefonických hovorov.
+
+Z porovnania modelov je zrejmé, že normálny model poskytuje o niečo vyššie odhady oboch štatistík v porovnaní s t-modelom, avšak tento rozdiel je počas celého vekového rozpätia konzistentný a nepresahuje 10 sekúnd. Zároveň v oboch modeloch vidieť typický vzor pre pravostranne šikmé rozdelenie: stredná hodnota leží výrazne nad mediánom, čo ukazuje, že napriek tomu, že väčšina hovorov je relatívne krátkych, existuje istý počet dlhých hovorov, ktoré priemernú dĺžku výrazne navýšia.
+
+## 5. Porovnanie s lineárnym modelom
+
+### 5.1 Lineárny regresný model
+
+```{r}
+# Lineárny regresný model
+lm_model <- lm(duration ~ age, data = joint_df)
+summary_lm <- summary(lm_model)
+
+cat("Lineárny regresný model: duration ~ age\n")
+cat("Koeficienty:\n")
+print(coef(summary_lm))
+cat("R-squared:", round(summary_lm$r.squared, 4), "\n")
+cat("Adjusted R-squared:", round(summary_lm$adj.r.squared, 4), "\n")
+
+# Predpovede z lineárneho modelu pre vybrané hodnoty veku
+lm_predictions <- predict(lm_model, newdata = data.frame(age = age_values), 
+                          interval = "confidence")
+
+lm_results <- data.frame(
+  Vek = age_values,
+  Predpoveď = round(lm_predictions[, "fit"], 1),
+  Dolný_limit = round(lm_predictions[, "lwr"], 1),
+  Horný_limit = round(lm_predictions[, "upr"], 1)
+)
+
+kable(lm_results, caption = "Predpovede lineárneho modelu pre dĺžku hovoru")
+```
+
+Ako referenčný model bol použity **jednoduchý lineárny regresný model**, ktorý modeluje dĺžku hovoru ako lineárnu funkciu veku. Model ukazuje, že vek je štatisticky významný prediktor dĺžky hovoru (p = 0.008), ale jeho vplyv je veľmi malý. **Koeficient pre vek je 1.0199**, čo znamená, že každý rok veku je spojený s nárastom dĺžky hovoru o približne **1.02 sekundy**. Toto je veľmi malý efekt, ktorý pravdepodobne nemá praktický význam.
+
+**Koeficient determinácie R² je 0.0017**, čo znamená, že vek vysvetľuje iba 0.17% variability dĺžky hovoru. Upravený R² je podobný (0.0015), čo potvrdzuje, že model má veľmi nízku vysvetľujúcu silu. Tento výsledok je v súlade s našimi predchádzajúcimi zisteniami o veľmi slabej korelácii medzi premennými.
+
+**Predpovede lineárneho modelu** pre vybrané vekové kategórie ukazujú **mierny lineárny nárast** dĺžky hovoru s vekom: od 236.3 sekúnd pre 20-ročných po 287.3 sekúnd pre 70-ročných. Intervaly spoľahlivosti pre tieto predpovede sú pomerne široké, čo odráža veľkú reziduálnu variabilitu modelu.
+
+### 5.2 Porovnanie modelov
+
+```{r}
+# Porovnanie predpovedí
+comparison <- data.frame(
+  Vek = age_values,
+  Normálny_stredná = sapply(conditional_results_norm, function(x) round(x$mean, 1)),
+  Normálny_medián = sapply(conditional_results_norm, function(x) round(x$median, 1)),
+  t_model_stredná = sapply(conditional_results_t, function(x) round(x$mean, 1)),
+  t_model_medián = sapply(conditional_results_t, function(x) round(x$median, 1)),
+  Lineárny_model = round(lm_predictions[, "fit"], 1)
+)
+
+kable(comparison, caption = "Porovnanie predpovedí rôznych modelov")
+
+# Grafické porovnanie
+comparison_long <- data.frame(
+  age = rep(age_grid, 5),
+  value = c(mean_values_norm, median_values_norm, mean_values_t, 
+            median_values_t, predict(lm_model, newdata = data.frame(age = age_grid))),
+  model = rep(c("Normálny (stredná)", "Normálny (medián)", 
+                "t-model (stredná)", "t-model (medián)", "Lineárny model"), 
+              each = length(age_grid))
+)
+
+ggplot(comparison_long, aes(x = age, y = value, color = model, linetype = model)) +
+  geom_line(size = 1.2) +
+  geom_point(data = data.frame(age = joint_df$age, duration = joint_df$duration), 
+             aes(x = age, y = duration), inherit.aes = FALSE,
+             alpha = 0.1, size = 0.5, color = "gray") +
+  labs(title = "Porovnanie predpovedí rôznych modelov",
+       x = "Vek (roky)", y = "Dĺžka hovoru (s)", 
+       color = "Model / Štatistika", linetype = "Model / Štatistika") +
+  theme_minimal() +
+  theme(legend.position = "bottom", legend.text = element_text(size = 8))
+```
+
+**Porovnanie predpovedí** rôznych modelov ukazuje, že všetky modely poskytujú podobné odhady podmienenej strednej hodnoty dĺžky hovoru. **Lineárny model a normálny viacrozmerný model** dávajú takmer identické predpovede strednej hodnoty. **t-model** vykazuje väčšiu variabilitu v predpovediach, čo je dôsledkom jeho schopnosti zachytiť ťažké chvosty. Mediány sú konzistentne nižšie ako stredné hodnoty vo všetkých modeloch, čo odráža pravostrannú šikmosť rozdelenia dĺžky hovoru.
+
+Zo grafického porovnania je vidno, že všetky modely zachytávajú veľmi slabý pozitívny vzťah medzi vekom a dĺžkou hovoru. Krivky pre rôzne modely sa výrazne prekrývajú a líšia sa len v detailoch. Pôvodné dáta (zobrazené ako sivé bodky) vykazujú veľkú variabilitu, ktorú žiadny z modelov nie je schopný dobre vysvetliť. To je v súlade s **nízkou hodnotou R²** v lineárnom modeli a **slabou koreláciou** medzi premennými.
+
+### 5.3 Hodnotenie predikčnej presnosti
+
+```{r}
+# Rozdelenie dát na trénovaciu a testovaciu množinu
+set.seed(2025)
+train_idx <- sample(1:nrow(joint_df), 0.8 * nrow(joint_df))
+train_data <- joint_df[train_idx, ]
+test_data <- joint_df[-train_idx, ]
+
+# Natrénovanie lineárneho modelu na trénovacích dátach
+lm_train <- lm(duration ~ age, data = train_data)
+
+# Predpovede lineárneho modelu na testovacích dátach
+lm_pred <- predict(lm_train, newdata = test_data)
+
+# Vytvorenie normálneho modelu na trénovacích dátach
+# Stabilnejšia metóda transformácie
+n_train <- nrow(train_data)
+u_train <- (rank(train_data$age) - 0.5) / n_train  # Pseudo-pozorovania pre age
+v_train <- (rank(train_data$duration) - 0.5) / n_train  # Pseudo-pozorovania pre duration
+
+# Transformácia na normálnu škálu s obmedzením, aby sme sa vyhli ±Inf
+u_norm_train <- qnorm(pmin(pmax(u_train, 0.001), 0.999))
+v_norm_train <- qnorm(pmin(pmax(v_train, 0.001), 0.999))
+
+# Odhad parametrov na trénovacích dátach
+mu_train <- colMeans(cbind(u_norm_train, v_norm_train))
+sigma_train <- cov(cbind(u_norm_train, v_norm_train))
+
+# Kontrola a regularizácia kovariančnej matice, ak je to potrebné
+eigen_values <- eigen(sigma_train)$values
+if(any(eigen_values <= 0)) {
+  # Regularizácia: pridanie malého čísla k diagonále
+  sigma_train <- sigma_train + diag(0.01, nrow = nrow(sigma_train))
+  cat("Kovariančná matica bola regularizovaná.\n")
+}
+
+# Funkcia na predpovedanie pomocou normálneho modelu
+predict_norm_model <- function(age_values, train_data, mu_train, sigma_train, n_sim = 1000) {
+  predictions <- numeric(length(age_values))
+  n_train <- nrow(train_data)
+  
+  for (i in 1:length(age_values)) {
+    # Transformácia veku na jednotkovú škálu pomocou empirickej distribučnej funkcie z trénovacích dát
+    F_age_train <- ecdf(train_data$age)
+    u_age <- F_age_train(age_values[i])
+    
+    # Obmedzenie, aby sme sa vyhli extrémnym hodnotám
+    u_age <- pmin(pmax(u_age, 0.001), 0.999)
+    z_age <- qnorm(u_age)
+    
+    # Podmienené rozdelenie pre transformovanú dĺžku hovoru
+    # Použitie vzorca pre podmienené rozdelenie viacrozmerného normálneho rozdelenia
+    mu_cond <- mu_train[2] + sigma_train[1,2]/sigma_train[1,1] * (z_age - mu_train[1])
+    sigma2_cond <- sigma_train[2,2] - sigma_train[1,2]^2/sigma_train[1,1]
+    
+    # Kontrola, či rozptyl nie je záporný (môže nastať kvôli numerickým chybám)
+    if (sigma2_cond <= 0) {
+      sigma2_cond <- 1e-10  # Malé kladné číslo
+    }
+    
+    sigma_cond <- sqrt(sigma2_cond)
+    
+    # Kontrola, či sigma_cond nie je NA alebo nekonečné
+    if (is.na(sigma_cond) || is.infinite(sigma_cond)) {
+      sigma_cond <- 1.0  # Základná hodnota
+    }
+    
+    # Simulácie z podmieneného rozdelenia
+    z_sim <- rnorm(n_sim, mu_cond, sigma_cond)
+    
+    # Transformácia späť na jednotkovú škálu
+    v_sim <- pnorm(z_sim)
+    
+    # Transformácia späť na pôvodnú škálu dĺžky hovoru pomocou kvantilov z trénovacích dát
+    duration_sim <- quantile(train_data$duration, probs = v_sim, type = 1)
+    
+    predictions[i] <- mean(duration_sim)
+  }
+  
+  return(predictions)
+}
+
+# Predpovede normálneho modelu na testovacích dátach
+norm_pred <- predict_norm_model(test_data$age, train_data, mu_train, sigma_train, n_sim = 1000)
+
+# Kontrola, či nie sú NA hodnoty v predpovediach
+if(any(is.na(norm_pred))) {
+  cat("Varovanie: Normálny model vrátil NA hodnoty v predpovediach.\n")
+  # Nahradenie NA hodnôt priemerom dĺžky hovoru z trénovacích dát
+  norm_pred[is.na(norm_pred)] <- mean(train_data$duration)
+}
+
+# Výpočet chýb
+lm_rmse <- sqrt(mean((test_data$duration - lm_pred)^2, na.rm = TRUE))
+norm_rmse <- sqrt(mean((test_data$duration - norm_pred)^2, na.rm = TRUE))
+
+lm_mae <- mean(abs(test_data$duration - lm_pred), na.rm = TRUE)
+norm_mae <- mean(abs(test_data$duration - norm_pred), na.rm = TRUE)
+
+error_comparison <- data.frame(
+  Metrika = c("RMSE", "MAE"),
+  Lineárny_model = c(round(lm_rmse, 2), round(lm_mae, 2)),
+  Normálny_model = c(round(norm_rmse, 2), round(norm_mae, 2)),
+  Rozdiel = c(round(norm_rmse - lm_rmse, 2), round(norm_mae - lm_mae, 2))
+)
+
+kable(error_comparison, caption = "Porovnanie predikčnej presnosti na testovacej množine")
+```
+
+Pre porovnanie predikčnej presnosti boli rozdelene dáta na trénovaciu (80%) a testovaciu (20%) množinu a bola vyhodnotenena výkonnosť **lineárneho modelu a normálneho viacrozmerného modelu**. Oba modely dosahujú veľmi podobnú predikčnú presnosť. **RMSE** (Root Mean Square Error) je približne **271.5-271.6 sekúnd pre oba modely**, pričom normálny model má mierne nižšiu chybu (rozdiel -0.07). **MAE** (Mean Absolute Error) je približne **170.3 sekúnd**, opäť s miernou výhodou pre normálny model (rozdiel -0.19). Tieto veľmi malé rozdiely naznačujú, že oba modely majú prakticky identickú predikčnú schopnosť.
+
+Z praktického hľadiska sú tieto chyby pomerne veľké v porovnaní s priemernou dĺžkou hovoru (256.8 sekúnd), čo opäť potvrdzuje, že **vek je veľmi slabým prediktorom dĺžky hovoru**. RMSE a MAE sú podobné, čo naznačuje, že chyby sú pomerne symetrické a nie sú výrazne ovplyvnené odľahlými hodnotami.
+
+```{r}
+# Grafické porovnanie predpovedí
+comparison_plot_data <- data.frame(
+  Skutočné = test_data$duration,
+  Lineárny_model = lm_pred,
+  Normálny_model = norm_pred
+)
+
+# Výber náhodnej vzorky pre prehľadnejší graf (max 200 bodov)
+set.seed(123)
+if (nrow(comparison_plot_data) > 200) {
+  sample_idx <- sample(1:nrow(comparison_plot_data), 200)
+  plot_sample <- comparison_plot_data[sample_idx, ]
+} else {
+  plot_sample <- comparison_plot_data
+}
+
+ggplot(plot_sample, aes(x = Skutočné, y = Lineárny_model)) +
+  geom_point(alpha = 0.5, color = "blue") +
+  geom_abline(slope = 1, intercept = 0, color = "red", linetype = "dashed") +
+  labs(title = "Lineárny model: Skutočné vs Predpovedané hodnoty",
+       x = "Skutočná dĺžka hovoru (s)", y = "Predpovedaná dĺžka hovoru (s)") +
+  theme_minimal()
+
+ggplot(plot_sample, aes(x = Skutočné, y = Normálny_model)) +
+  geom_point(alpha = 0.5, color = "green") +
+  geom_abline(slope = 1, intercept = 0, color = "red", linetype = "dashed") +
+  labs(title = "Normálny model: Skutočné vs Predpovedané hodnoty",
+       x = "Skutočná dĺžka hovoru (s)", y = "Predpovedaná dĺžka hovoru (s)") +
+  theme_minimal()
+```
+
+Grafy skutočných vs. predpovedaných hodnôt pre oba modely ukazujú, že predpovede sú sústredené okolo priemeru dĺžky hovoru a **nedokážu zachytiť veľkú variabilitu v skutočných dátach**. Body sú rozptýlené pozdĺž celej osi x (skutočné hodnoty), zatiaľ čo **predpovedané hodnoty** sú sústredené v úzkom rozsahu okolo **250-280 sekúnd**. Toto je typické pre modely s nízkou vysvetľujúcou silou - predpovedajú približne rovnakú hodnotu pre všetky pozorovania, čo zodpovedá priemeru závislej premennej.
+
+**Čiara y=x** (červená prerušovaná čiara) reprezentuje dokonalú predikciu. V oboch grafoch je zrejmé, že väčšina bodov leží ďaleko od tejto čiary, čo potvrdzuje nízku predikčnú presnosť oboch modelov. Oba modely majú podobný vzor rozptylu, čo je v súlade s podobnými hodnotami RMSE a MAE.
+
+```{r}
+# Porovnanie rezíduí
+residuals_data <- data.frame(
+  Model = rep(c("Lineárny", "Normálny"), each = nrow(test_data)),
+  Rezíduá = c(test_data$duration - lm_pred, test_data$duration - norm_pred)
+)
+
+ggplot(residuals_data, aes(x = Model, y = Rezíduá, fill = Model)) +
+  geom_boxplot(alpha = 0.7) +
+  geom_hline(yintercept = 0, color = "red", linetype = "dashed") +
+  labs(title = "Porovnanie rezíduí modelov",
+       x = "Model", y = "Rezíduá (skutočné - predpovedané)") +
+  theme_minimal() +
+  theme(legend.position = "none")
+
+# Výpočet R-squared pre oba modely
+r2_lm <- 1 - sum((test_data$duration - lm_pred)^2) / sum((test_data$duration - mean(test_data$duration))^2)
+r2_norm <- 1 - sum((test_data$duration - norm_pred)^2) / sum((test_data$duration - mean(test_data$duration))^2)
+
+cat("R-squared pre lineárny model:", round(r2_lm, 4), "\n")
+cat("R-squared pre normálny model:", round(r2_norm, 4), "\n")
+
+# Porovnanie výpočtového času
+cat("\nPorovnanie výpočtového času:\n")
+system.time({
+  lm_pred_time <- predict(lm_train, newdata = test_data)
+})
+cat("Lineárny model: rýchly\n")
+
+system.time({
+  norm_pred_time <- predict_norm_model(test_data$age, train_data, mu_train, sigma_train, n_sim = 1000)
+})
+cat("Normálny model: pomalší (vyžaduje simulácie)\n")
+```
+
+Porovnanie rezíduí pomocou **boxplotov** ukazuje, že oba modely majú podobné rozdelenie rezíduí. Rezíduá sú približne symetrické okolo nuly, ale vykazujú výraznú pravostrannú šikmosť, čo je dôsledkom pravostranne šikmého rozdelenia dĺžky hovoru. Normálny model má o niečo menší interkvartilový rozsah (šírka krabice), čo naznačuje mierne menšiu variabilitu rezíduí.
+
+**R²** na testovacej množine je záporné pre oba modely (-0.0072 pre lineárny model a -0.0067 pre normálny model). **Záporné R²** znamená, že model je horší ako jednoduchý model, ktorý vždy predpovedá priemer závislej premennej. Tento výsledok môže byť spôsobený tým, že testovacia množina má iné štatistické charakteristiky ako trénovacia množina, alebo že model je príliš jednoduchý na to, aby zachytil štruktúru dát.
+
+Z hľadiska výpočtovej náročnosti je **lineárny model výrazne rýchlejší** (prakticky okamžitá predikcia), zatiaľ čo **normálny model vyžaduje simulácie a je pomalší** (približne 2.5 sekundy na predikciu pre testovaciu množinu). Tento rozdiel v rýchlosti môže byť dôležitý pri aplikáciách, kde sa vyžadujú rýchle predpovede alebo pri práci s veľkými dátami.
+
+## 6. Výsledky a záver
+
+### 6.1 Výsledky.
+
+**Závislosť medzi premennými** je veľmi slabá, čo potvrdzujú nízke hodnoty Pearsonovej (r = 0.041) aj Spearmanovej (rho = 0.028) korelácie. Vek klienta vysvetľuje len minimálnu časť variability dĺžky hovoru (R² ≈ 0.0017 v lineárnom modeli). To znamená, že pre praktické účely bankového marketingu nie je vek klienta dobrou predikčnou premennou pre dĺžku telefónneho hovoru.
+
+**Vhodnosť modelov** bola hodnotená pomocou informačných kritérií AIC a BIC. Napriek očakávaniu, že viacrozmerné t-rozdelenie bude lepšie zachytávať ťažké chvosty pozorované v dátach dĺžky hovoru, viacrozmerné normálne rozdelenie malo nižšie (lepšie) hodnoty oboch kritérií. Tento prekvapivý výsledok možno vysvetliť tým, že slabá závislosť medzi premennými spôsobuje, že prínos dodatočného parametru (stupňov voľnosti) v t-modely nekompenzuje stratu v parciálnej verajednoduchosti.
+
+**Marginálne rozdelenia** ukázali, že vek klienta sa dá dobre modelovať normálnym rozdelením, hoci gama rozdelenie malo nižšie AIC. Dĺžka hovoru má výrazne pravostranne šikmé rozdelenie, ktoré je vhodnejšie modelovať lognormálnym alebo gama rozdelením. Pre účely združeného modelovania sme zvolili normálne rozdelenie pre vek a gama rozdelenie pre dĺžku hovoru.
+
+**Podmienené charakteristiky** dĺžky hovoru v závislosti od veku potvrdili veľmi slabý pozitívny vzťah. Stredná dĺžka hovoru sa zvyšuje s vekom približne o 1.02 sekundy na každý rok (podľa lineárneho modelu), ale tento vzťah je taký slabý, že pravdepodobne nemá praktický význam v kontexte bankového marketingu.
+
+### 6.2 Porovnanie s lineárnym modelom
+
+Porovnanie viacrozmerného normálneho modelu s klasickým lineárnym regresným modelom ukázalo, že oba prístupy poskytujú veľmi podobné výsledky. V predikčnej presnosti sa modely líšia len nepatrne (RMSE 271.58 vs 271.51 sekúnd, MAE 170.28 vs 170.09 sekúnd), pričom normálny model má miernu výhodu. Táto podobnosť je dôsledkom veľmi slabej závislosti medzi premennými - keď sú premenné takmer nezávislé, podmienené rozdelenie sa veľmi nelíši od marginálneho rozdelenia a viacrozmerný model neprináša výraznú pridanú hodnotu oproti jednoduchšiemu lineárnemu modelu.
+
+**Výhody a nevýhody** oboch prístupov:
+
+- **Lineárny model** je jednoduchší, ľahšie interpretovateľný a výpočtovo efektívnejší. Poskytuje priamo interpretovateľné koeficienty a štandardné chyby. Avšak, predpokladá lineárny vzťah a konštantný rozptyl rezíduí, čo môže byť obmedzujúce pre dáta s komplexnou štruktúrou závislosti.
+- **Viacrozmerný normálny model** je flexibilnejší, umožňuje modelovať zložitejšie formy závislosti a ne-gaussovské marginálne rozdelenia pomocou transformácií. Avšak, je výpočtovo náročnejší (vyžaduje simulácie), menej interpretovateľný a v prípade veľmi slabej závislosti medzi premennými neprináša výrazné zlepšenie oproti jednoduchším modelom.
+
+# **Záver projektu**
+
+Tento projekt analyzoval dataset Bank Marketing z troch perspektív: regresnej analýzy, klasifikácie a modelovania združeného rozdelenia pravdepodobnosti.
+
+V **regresnej časti** bola modelovana dĺžku telefónneho hovoru na základe demografických a makroekonomických premenných. Modely majú obmedzenú predikčnú silu (nízke R²), čo naznačuje, že vybrané premenné nedokážu dostatočne vysvetliť variabilitu dĺžky hovoru. Najlepšie výsledky dosiahla regularizovaná metóda LASSO, avšak rozdiely oproti jednoduchému lineárnemu modelu boli minimálne. Transformácia závislej premennej sa neukázala ako účinná.
+
+V **klasifikačnej časti** bola predpovedana úspešnosť marketingového hovoru na základe veku klienta a úrokovej sadzby Euribor. Všetky modely boli výrazne ovplyvnené nevyváženosťou tried, čo viedlo k vysokej špecificite, ale veľmi nízkej senzitivite. Najlepšie výsledky podľa AUC dosiahli Naive Bayes a logistická regresia, avšak ich praktická využiteľnosť je obmedzená kvôli nízkej schopnosti identifikovať pozitívne prípady.
+
+V **analýze združeného rozdelenia** skúmany vzťah medzi vekom a dĺžkou hovoru, je veľmi slaba závislosť medzi týmito premennými. Viacrozmerné normálne rozdelenie sa ukázalo ako vhodnejšie ako t-rozdelenie, ale jeho predikčná sila bola podobná jednoduchému lineárnemu modelu.
+
+Hlavným zistením celej analýzy je, že **vybrané premenné majú obmedzenú vysvetľujúcu a predikčnú silu** pre dĺžku hovoru aj úspešnosť marketingového kontaktu. To naznačuje, že pre praktické využitie v bankovom marketingu by bolo potrebné doplniť dáta o ďalšie premenné, ako sú behaviorálne charakteristiky klientov, špecifické produkty banky alebo kontextové faktory hovoru.
