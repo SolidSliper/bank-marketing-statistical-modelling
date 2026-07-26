@@ -103,7 +103,7 @@ rmarkdown::render("projektPMSM.Rmd")
 
 The CSV must be in the working directory. Output is a self-contained HTML report. Note the bootstrap (2000 replications) and the joint-model simulations make a full knit take a few minutes.
 
-## Roadmap
+## Implemented
 
 - [x] Exploratory analysis, correlation structure, train/test split
 - [x] Linear models with interaction and transformation, residual and VIF diagnostics
@@ -112,12 +112,6 @@ The CSV must be in the working directory. Output is a self-contained HTML report
 - [x] Five classifiers with ROC/AUC, threshold analysis, decision regions
 - [x] Copula-style joint modelling, multivariate normal vs t, marginal fitting
 - [x] Conditional characteristics and comparison against linear regression
-- [ ] **Handle the class imbalance properly** — SMOTE, class weights, or a cost-optimised threshold. Reporting 0% sensitivity is the honest first step, but the next one is fixing it.
-- [ ] **Add predictors to the classification part.** Two variables is a course constraint; `duration`, `pdays` and `poutcome` are known to be the strong signals in this dataset.
-- [ ] **Cross-validate the model comparison** — the regression models land within 0.4 s RMSE of each other on a single split, which is inside the noise. `caret::train` with repeated CV would say whether the LASSO edge is real.
-- [ ] **Actual copulas** — the empirical-CDF-to-normal-scale route approximates a Gaussian copula by hand; `copula::fitCopula` with a t or Clayton copula would test tail dependence directly
-- [ ] Split the 1890-line document into three child Rmd files
-- [ ] English version of the write-up
 
 ## Acknowledgments
 
